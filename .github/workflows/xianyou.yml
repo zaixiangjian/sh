@@ -51,7 +51,6 @@ jobs:
             "zaixiangjian/seaweedfs"
             "zaixiangjian/minio"
             "zaixiangjian/backrest"
-            "zaixiangjian/backrest:v1.14.1"
             "zaixiangjian/cloudreve"
             "zaixiangjian/vaultwarden"
             "zaixiangjian/aio"
