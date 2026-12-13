@@ -142,21 +142,21 @@ br_install() {
     if br_run "$image"; then echo "✅ 启动成功，端口 $host_port"; else echo "❌ 启动失败，保留目录供检查。"; return 1; fi
 }
 br_update() {
-    local image=$1
+    local image=$1 current_image
     command -v python3 >/dev/null || { echo "❌ 需要 Python 3。"; return 1; }
-    br_matches "$image" || return 1
+    current_image=$(br_current_image) || return 1
     # 读取现有 Docker 配置；不生成/重置 config.json 或账号密码。
-    python3 - "$docker_name" "$image" "$app_base_dir" "${DATA_MOUNTS[@]}" <<'PY'
+    python3 - "$docker_name" "$image" "$current_image" "$app_base_dir" "${DATA_MOUNTS[@]}" <<'PY'
 import json, subprocess, sys, time, uuid
-name, image, base = sys.argv[1:4]
+name, image, current_image, base = sys.argv[1:5]
 def docker(*args, capture=False):
     return subprocess.check_output(['sudo','docker',*args], text=True) if capture else subprocess.check_call(['sudo','docker',*args], stdout=subprocess.DEVNULL)
 try:
     c = json.loads(docker('container','inspect',name,capture=True))[0]
-    if c['Config']['Image'] != image: raise ValueError('镜像来源不匹配')
+    if c['Config']['Image'] != current_image: raise ValueError('当前镜像已变化，请重试')
     from pathlib import Path
     desired = {}
-    for entry in sys.argv[4:]:
+    for entry in sys.argv[5:]:
         source, sep, target = entry.partition(':')
         if not sep or not source.startswith('/') or not target.startswith('/userdata/') or ':' in target or '..' in target.split('/') or '.' in target.split('/') or target.endswith('/') or target in desired:
             raise ValueError('DATA_MOUNTS 格式无效或目标重复')
@@ -199,9 +199,13 @@ try:
     for opt in hc.get('SecurityOpt') or []: args += ['--security-opt',opt]
     for host in hc.get('ExtraHosts') or []: args += ['--add-host',host]
     for k,v in (hc.get('Tmpfs') or {}).items(): args += ['--tmpfs',k+':'+v]
-    ep=cfg.get('Entrypoint') or []
-    if ep: args += ['--entrypoint',ep[0]]
-    args += [image]+ep[1:]+(cfg.get('Cmd') or [])
+    if image == current_image:
+        ep=cfg.get('Entrypoint') or []
+        if ep: args += ['--entrypoint',ep[0]]
+        args += [image]+ep[1:]+(cfg.get('Cmd') or [])
+    else:
+        # 切换来源时使用目标镜像的默认启动命令，避免引用旧镜像内的路径。
+        args += [image]
     docker('pull',image)
     old=name+'-before-update-'+uuid.uuid4().hex[:12]
     running=c['State']['Running']
