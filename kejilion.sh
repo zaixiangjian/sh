@@ -1,5 +1,5 @@
 #!/bin/bash
-sh_v="0.0.22"
+sh_v="0.0.23"
 
 bai='\033[0m'
 hui='\e[37m'
@@ -6040,6 +6040,7 @@ linux_panel() {
     check_path "62" "/usr/local/x-ui"
     check_docker "63" "rustfs"
     check_docker "64" "seaweedfs"
+    check_cmd "65" "caddydns"
     check_docker "67" "owncloud"
     check_docker "68" "m38u8"
     check_docker "69" "it-tools"
@@ -6181,12 +6182,12 @@ linux_panel() {
     echo -e "$(panel_menu_item_green_if_installed 51 "${gl_kjlan}51. ${gl_bai}极光面板" "51. 极光面板")\033[48G$(panel_menu_item_green_if_installed 52 "${gl_kjlan}52. ${gl_bai}emby安装" "52. emby安装")"
     echo -e "$(panel_menu_item_green_if_installed 53 "${gl_kjlan}53. ${gl_bai}NextermSSH链接 48 79${gl_huang}★${gl_bai}" "53. NextermSSH链接 48 79★")\033[48G$(panel_menu_item_green_if_installed 54 "${gl_kjlan}54. ${gl_bai}webssh ${gl_huang}★${gl_bai}" "54. webssh ★")"
     echo -e "$(panel_menu_item_green_if_installed 55 "${gl_kjlan}55. ${gl_bai}安装包openlist4.0.8 87 号" "55. 安装包openlist4.0.8 ★")\033[48G$(panel_menu_item_green_if_installed 56 "${gl_kjlan}56. ${gl_bai}umami网站流量统计系统" "56. umami网站流量统计系统")"
-    echo -e "$(panel_menu_item_green_if_installed 57 "${gl_kjlan}57. ${gl_bai}dify安装 ${gl_huang}★${gl_bai}" "57. dify安装 ★")\033[48G$(panel_menu_item_green_if_installed 58 "${gl_kjlan}58. ${gl_bai}安装caddy" "58. 安装caddy")"
+    echo -e "$(panel_menu_item_green_if_installed 57 "${gl_kjlan}57. ${gl_bai}dify安装 ${gl_huang}★${gl_bai}" "57. dify安装 ★")\033[48G$(panel_menu_item_green_if_installed 58 "${gl_kjlan}58. ${gl_bai}安装caddy（DNS版使用65）" "58. 安装caddy（DNS版使用65）")"
     echo -e "$(panel_menu_item_green_if_installed 59 "${gl_kjlan}59. ${gl_bai}docker安装rustdesk服务端 ${gl_huang}★${gl_bai}" "59. docker安装rustdesk服务端 ★")\033[48G$(panel_menu_item_green_if_installed 60 "${gl_kjlan}60. ${gl_bai}docker安装rustdesk中继端" "60. docker安装rustdesk中继端")"
     echo -e "${gl_kjlan}------------------------"
     echo -e "$(panel_menu_item_green_if_installed 61 "${gl_kjlan}61. ${gl_bai}安装rustdesk远程桌面 ${gl_huang}★${gl_bai}" "61. 安装rustdesk远程桌面 ★")\033[48G$(panel_menu_item_green_if_installed 62 "${gl_kjlan}62. ${gl_bai}安装x-ui" "62. 安装x-ui")"
     echo -e "$(panel_menu_item_green_if_installed 63 "${gl_kjlan}63. ${gl_bai}安装rustfs对象存储推荐 ${gl_huang}★${gl_bai}" "63. 安装rustfs对象存储推荐 ★")\033[48G$(panel_menu_item_green_if_installed 64 "${gl_kjlan}64. ${gl_bai}安装seaweedfs对象存储" "64. 安装seaweedfs对象存储")"
-    echo -e "$(panel_menu_item_green_if_installed 65 "${gl_kjlan}65. ${gl_bai}安装caddy DNS版使用66配置反代 ${gl_huang}★${gl_bai}" "65. 安装caddy DNS版使用66配置反代 ★")\033[48G$(panel_menu_item_green_if_installed 66 "${gl_kjlan}66. ${gl_bai}安装65caddy DNS配置版" "66. 安装65caddy DNS配置版")"
+    echo -e "$(panel_menu_item_green_if_installed 65 "${gl_kjlan}65. ${gl_bai}安装caddy DNS版（官方版使用58） ${gl_huang}★${gl_bai}" "65. 安装caddy DNS版（官方版使用58） ★")\033[48G$(panel_menu_item_green_if_installed 66 "${gl_kjlan}66. ${gl_bai}安装65caddy DNS配置版" "66. 安装65caddy DNS配置版")"
     echo -e "$(panel_menu_item_green_if_installed 67 "${gl_kjlan}67. ${gl_bai}ownCloud网盘安装 ${gl_huang}★${gl_bai}" "67. ownCloud网盘安装 ★")\033[48G$(panel_menu_item_green_if_installed 68 "${gl_kjlan}68. ${gl_bai}安装M38u8安装完成使用58添加反代" "68. 安装M38u8安装完成使用58添加反代")"
     echo -e "$(panel_menu_item_green_if_installed 69 "${gl_kjlan}69. ${gl_bai}it-tools工具箱 ${gl_huang}★${gl_bai}" "69. it-tools工具箱 ★")\033[48G$(panel_menu_item_green_if_installed 70 "${gl_kjlan}70. ${gl_bai}安装盘搜" "70. 安装盘搜")"
     echo -e "${gl_kjlan}------------------------"
@@ -8461,19 +8462,11 @@ docker compose up -d"
 
       read -p "按任意键继续..." -n1
       ;;
+
+
       58)
-        clear
-        echo "▶️ 正在下载并启动 caddy 安装脚本..."
-        caddy_script="/root/caddy.sh"
-        caddy_script_url="https://raw.githubusercontent.com/zaixiangjian/sh/main/anzhuangcaddy.sh"
-        if curl -fsSL "$caddy_script_url" -o "$caddy_script"; then
-          chmod +x "$caddy_script"
-          bash "$caddy_script"
-          echo "✅ caddy安装完成，脚本已保存到：$caddy_script"
-        else
-          echo "❌ 下载失败：$caddy_script_url"
-          return 1
-        fi
+        run_local_first_app_script "▶️ 正在启动Caddy官方版..." "/root/yingyong/58caddy.sh" "https://raw.githubusercontent.com/zaixiangjian/sh/main/yingyong/58caddy.sh" "linux_app_ports"
+        echo "✅ Caddy官方版启动完成。"
         ;;
 
 
@@ -8631,10 +8624,8 @@ rm -rf /etc/x-ui"
         ;;
 
       65)
-        clear
-        echo "▶️ 正在启动caddy DNS版 安装..."
-        bash <(curl -fsSL https://raw.githubusercontent.com/zaixiangjian/sh/main/anzhuangcaddydnspeizhi.sh)
-        echo "✅ caddy DNS版 安装完成。"
+        run_local_first_app_script "▶️ CaddyDNS版..." "/root/yingyong/65caddycloudflaredns.sh" "https://raw.githubusercontent.com/zaixiangjian/sh/main/yingyong/65caddycloudflaredns.sh" "linux_app_ports"
+        echo "✅ CaddyDNS版完成。"
         ;;
 
       66)
