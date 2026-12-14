@@ -238,7 +238,7 @@ choose_site_token() {
     printf '%s\n' "${options[n-1]}"
 }
 add_reverse_proxy() (
-    local remark domain public host port file token_name rc
+    local remark domain public host port file token_name='' rc other url existing_token names
     check_paths && config_init || exit 1
     IFS= read -r -p '请输入该网站的备注（必填）：' remark || exit 1
     [[ $remark =~ [^[:space:]] && $remark != *[[:cntrl:]]* ]] || { err '备注无效。'; exit 1; }
@@ -253,11 +253,28 @@ add_reverse_proxy() (
     port_ok "$port" || { err '后端端口无效。'; exit 1; }; port=$((10#$port))
     file="$CADDY_DIR/sites/$domain-$public.caddy"
     [[ ! -e $file && ! -L $file ]] || { err '此域名和 HTTPS 端口组合已存在。'; exit 1; }
-    token_name=$(choose_site_token) || { rc=$?; if ((rc==2)); then echo '已取消'; exit 0; fi; exit 1; }
+    for other in "$CADDY_DIR"/sites/*.caddy; do
+        [[ -f $other && ! -L $other ]] || continue
+        url=$(site_address "$other") || continue
+        [[ ${url,,} == "https://$domain:"* ]] || continue
+        [[ ${url##*:} != "$public" ]] || { err '此域名和 HTTPS 端口组合已存在。'; exit 1; }
+        existing_token=$(site_token_name "$other") || { err '该域名已有站点，但无法识别其 API 变量。'; exit 1; }
+        [[ -z $token_name || $token_name == "$existing_token" ]] || { err '该域名的 API 变量不一致，请先用 24 统一。'; exit 1; }
+        token_name=$existing_token
+    done
+    if [[ -n $token_name ]]; then
+        names=$(configured_token_names) && grep -Fxq -- "$token_name" <<< "$names" || { err '该域名使用的 API 变量未配置，请先用 3 添加。'; exit 1; }
+        printf '沿用该域名的 API 变量：%s\n' "$token_name"
+    else
+        token_name=$(choose_site_token) || { rc=$?; if ((rc==2)); then echo '已取消'; exit 0; fi; exit 1; }
+    fi
     ( set -o noclobber; printf '# TAG: %s\nhttps://%s:%s {\n    tls {\n        dns cloudflare {env.%s}\n    }\n    reverse_proxy %s:%s\n}\n' "$remark" "$domain" "$public" "$token_name" "$host" "$port" > "$file" ) || exit 1
     if ! reload_caddy; then rm -f -- "$file"; err '配置未生效，已移除新增站点。'; exit 1; fi
     printf '访问地址：https://%s:%s\n' "$domain" "$public"
 )
+site_address() {
+    awk '$1 ~ /^https:\/\/[a-zA-Z0-9.-]+:[0-9]+$/ && $2=="{" {print $1; found=1; exit} END {if(!found) exit 1}' "$1"
+}
 site_label() {
     awk '
         /^# TAG: / && tag=="" {tag=substr($0,8); next}
@@ -285,12 +302,12 @@ collect_site_list() {
     done
 }
 switch_site_token() (
-    local file current key n i temp rc
-    local -a files=() labels=() tokens=()
+    local file current key n i temp rc url domain failed
+    local -a files=() labels=() tokens=() pending=() applied=()
     check_paths && dir_or_missing "$CADDY_DIR/sites" || exit 1
     collect_site_list files labels
     ((${#files[@]})) || { echo '暂无站点。'; exit 0; }
-    echo '请选择要切换 API 变量的站点：'
+    echo '请选择站点；切换会应用到同一域名的所有端口：'
     for i in "${!files[@]}"; do
         tokens[i]=$(site_token_name "${files[i]}") || tokens[i]=''
         printf '%s. %s\n（当前：%s）\n\n' "$((i+1))" "${labels[i]}" "${tokens[i]:-无法识别，不可切换}"
@@ -298,26 +315,43 @@ switch_site_token() (
     IFS= read -r -p '请输入序号选择（回车默认取消）：' n || exit 0
     [[ -n $n ]] || exit 0
     [[ $n =~ ^[1-9][0-9]{0,6}$ ]] && ((n<=${#files[@]})) || { err '无效选择。'; exit 1; }
-    file=${files[n-1]}; current=${tokens[n-1]}
-    [[ -n $current ]] || { err '此站点的 API 变量无法识别，未修改配置。'; exit 1; }
+    url=$(site_address "${files[n-1]}") || exit 1
+    domain=${url%:*}; domain=${domain,,}
+    for i in "${!files[@]}"; do
+        url=$(site_address "${files[i]}") || exit 1
+        [[ ${url,,} == "$domain:"* ]] || continue
+        [[ -n ${tokens[i]} ]] || { err '同域名有站点的 API 变量无法识别，未修改配置。'; exit 1; }
+        pending+=("$i")
+    done
     key=$(choose_site_token) || { rc=$?; if ((rc==2)); then echo '已取消'; exit 0; fi; exit 1; }
-    [[ $current != "$key" ]] || { echo '站点已使用此 API 变量，无需切换。'; exit 0; }
     temp=$(mktemp -d "$CADDY_DIR/sites/.token-switch.XXXXXX") || exit 1
     trap 'rm -rf -- "$temp"' EXIT
-    cp -p -- "$file" "$temp/old" || exit 1
-    awk -v old="{env.$current}" -v new="{env.$key}" '
+    for i in "${pending[@]}"; do
+        file=${files[i]}; current=${tokens[i]}
+        [[ $current != "$key" ]] || continue
+        cp -p -- "$file" "$temp/old.$i" || exit 1
+        awk -v old="{env.$current}" -v new="{env.$key}" '
         $1=="dns" && $2=="cloudflare" && $3==old && NF==3 {
             sub(/\{env\.[A-Z_]+\}/,new); changed++
         }
         {print}
         END {if (changed!=1) exit 1}
-    ' "$temp/old" > "$temp/new" || exit 1
-    chmod --reference="$file" "$temp/new" && mv -T -- "$temp/new" "$file" || exit 1
-    if ! reload_caddy; then
-        mv -T -- "$temp/old" "$file" || { trap - EXIT; err "无法恢复站点文件，请检查：$temp"; exit 1; }
-        err '切换未生效，已恢复原配置。'; exit 1
+        ' "$temp/old.$i" > "$temp/new.$i" || exit 1
+        chmod --reference="$file" "$temp/new.$i" || exit 1
+    done
+    for i in "${pending[@]}"; do
+        [[ -f $temp/new.$i ]] || continue
+        if mv -T -- "$temp/new.$i" "${files[i]}"; then applied+=("$i"); else failed=1; break; fi
+    done
+    if ((${#applied[@]} == 0)) && [[ -z $failed ]]; then echo '该域名已统一使用此 API 变量。'; exit 0; fi
+    if [[ -n $failed ]] || ! reload_caddy; then
+        failed=''
+        for i in "${applied[@]}"; do mv -T -- "$temp/old.$i" "${files[i]}" || failed=1; done
+        if [[ -n $failed ]]; then trap - EXIT; err "部分站点未能恢复，原文件保留在：$temp"
+        else err '切换未生效，已恢复原配置。'; fi
+        exit 1
     fi
-    printf '已切换：%s → %s\n' "${labels[n-1]}" "$key"
+    printf '已统一切换：%s 的 %s 个端口 → %s\n' "${domain#https://}" "${#pending[@]}" "$key"
 )
 list_sites() {
     local -a files=() labels=()
@@ -325,7 +359,9 @@ list_sites() {
     if ((${#labels[@]})); then printf '%s\n' "${labels[@]}"; else echo '暂无站点。'; fi
 }
 delete_reverse_proxy() (
-    local file n temp i answer; local -a files=() labels=()
+    local file n temp i answer host url other cert shared=0 removed=0
+    local -a files=() labels=()
+    check_paths && dir_or_missing "$CERT_DIR" && dir_or_missing "$CADDY_DIR/sites" || exit 1
     collect_site_list files labels
     echo '请选择要删除的反代配置：'
     for i in "${!files[@]}"; do printf '%s. %s\n' "$((i+1))" "${labels[i]}"; done
@@ -333,12 +369,37 @@ delete_reverse_proxy() (
     IFS= read -r -p '请输入序号选择（回车默认取消）：' n || exit 0
     [[ $n =~ ^[1-9][0-9]{0,6}$ ]] && ((n<=${#files[@]})) || exit 0
     printf '将删除：%s\n' "${labels[n-1]}"
+    echo '如果域名没有其他站点使用，也会删除它在本机存储中的证书和私钥；不会撤销证书。'
     if ! IFS= read -r -p '请输入 y 确认删除（回车或其他输入取消）：' answer || [[ $answer != y ]]; then
         echo '已取消删除。'; exit 0
     fi
-    file=${files[n-1]}; temp=$(mktemp "$CADDY_DIR/sites/.deleted.XXXXXX") || exit 1
+    file=${files[n-1]}
+    url=${labels[n-1]##* https://}; host=${url%:*}; host=${host,,}
+    [[ $host =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || { err '无法识别域名，已取消删除。'; exit 1; }
+    temp=$(mktemp "$CADDY_DIR/sites/.deleted.XXXXXX") || exit 1
     mv -T -- "$file" "$temp" || exit 1
-    if reload_caddy; then rm -f -- "$temp" && printf '已删除：%s\n' "${labels[n-1]}"; else mv -T -- "$temp" "$file"; exit 1; fi
+    if ! reload_caddy; then mv -T -- "$temp" "$file"; exit 1; fi
+    rm -f -- "$temp" || exit 1
+    printf '已删除：%s\n' "${labels[n-1]}"
+    # Inspect the remaining adapted config, including imports, before removing exact-host storage.
+    if ! "$CADDY_BIN" adapt --config "$CADDY_FILE" --adapter caddyfile 2>/dev/null | python3 -c '
+import json,sys
+host=sys.argv[1]
+def refers(obj):
+    if isinstance(obj,dict): return any(refers(v) for v in obj.values())
+    if isinstance(obj,list): return any(refers(v) for v in obj)
+    return isinstance(obj,str) and host in obj.lower()
+sys.exit(1 if refers(json.load(sys.stdin).get("apps",{})) else 0)
+' "$host" 2>/dev/null; then shared=1; fi
+    if ((shared)); then echo '仍有配置引用此域名，或无法确认引用情况，保留证书。'; exit 0; fi
+    for other in "$CERT_DIR"/*; do
+        [[ -d $other && ! -L $other ]] || continue
+        cert="$other/$host"
+        [[ -d $cert && ! -L $cert ]] || continue
+        rm -rf -- "$cert" || { err '站点已删除，但证书清理失败。'; exit 1; }
+        ((removed+=1))
+    done
+    printf '已清理此域名的证书目录：%s 个。\n' "$removed"
 )
 edit_file() (
     local file=$1 mode=$2 temp candidate had=0 active=0
@@ -566,7 +627,7 @@ restore_app() (
         bin="$temp/caddydns"; compile_dns "$bin" || exit 1
     fi
     validate_config "$bin" "$stage/caddydns/Caddyfile" "$stage/env.conf" || exit 1
-    printf '恢复将替换 DNS 版的配置、证书和环境变量，并启动 %s。\n备份：%s\n' "$SERVICE_NAME" "$selected"
+    printf '覆盖恢复：将替换当前站点、证书和 API 变量。备份中没有的站点不会保留。\n备份：%s\n' "$selected"
     echo '备份中可识别的站点（恢复不修改访问端口）：'
     ( CADDY_DIR="$stage/caddydns"; list_sites )
     confirm || { echo '已取消'; exit 0; }
@@ -646,7 +707,11 @@ show_menu() {
         echo '9. 默认启用/更新 Cloudflare 真实 IP 信任'
     fi
     echo '10. 实时日志'
-    echo '21. 备份'
+    if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
+        printf '21. 备份%s（备份到%s目录）%s\n' "$GREEN" "$BACKUP_DIR" "$RESET"
+    else
+        printf '21. 备份（备份到%s目录）\n' "$BACKUP_DIR"
+    fi
     echo '22. 恢复'
     echo '23. 编辑环境变量文件'
     echo '24. 查看/切换站点 API 密钥'
