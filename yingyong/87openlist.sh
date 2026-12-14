@@ -241,8 +241,11 @@ def update():
         if not ftps_anchor_ready():raise RuntimeError('FTPS父挂载点未就绪或不是shared，拒绝更新')
     docker('pull', image)
     target = json.loads(docker('image', 'inspect', image))[0]['Id']
-    if target == x['Image']:
-        print('实际镜像已一致，无需重建。')
+    primary = x['HostConfig']['PortBindings']['5244/tcp']
+    if s3_bind not in ('127.0.0.1', '0.0.0.0') or len(primary) != 1:
+        raise RuntimeError('绑定地址无效或网页端口存在多个映射，未替换容器')
+    if target == x['Image'] and primary[0]['HostIp'] == s3_bind:
+        print('实际镜像与绑定地址已一致，无需重建。')
         return
     hc, cfg = x['HostConfig'], x['Config']
     # 环境只保存在临时内存文件系统中，结束即清理；不生成恢复材料。
@@ -262,7 +265,7 @@ def update():
         if any(m.get('Destination')=='/mnt/ftps' for m in x['Mounts']):args+=['-v','/home/docker/挂载目录:/mnt/ftps:rw,rslave']
         for port, binds in (hc.get('PortBindings') or {}).items():
             for bind in binds or []:
-                ip = bind['HostIp']
+                ip = s3_bind if port == '5244/tcp' else bind['HostIp']
                 ip = '[' + ip + ']' if ':' in ip else ip
                 args += ['-p', (ip + ':' if ip else '') + bind['HostPort'] + ':' + port]
         for k, v in (cfg.get('Labels') or {}).items():
@@ -285,7 +288,7 @@ def update():
             if x['State']['Running']:
                 docker('start', new_id)
                 ready(new_id)
-            print('直接更新完成，数据目录、端口与环境变量保留；未创建备份或恢复材料。')
+            print(f'直接更新完成，网页绑定：{s3_bind}；保留原端口、数据目录和环境变量。')
             if not x['State']['Running']:
                 print('原实例已停止，新实例保持停止。')
         except BaseException:
@@ -538,12 +541,16 @@ print("远端摘要与本地一致，推送验证通过。")
 ' "$local_id"
 }
 update_official() {
+    local bind
+    IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' bind || return 1
+    bind=${bind:-127.0.0.1}
+    [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { echo '绑定地址无效。' >&2; return 1; }
     require_docker || return 1
     echo "将更新当前实例，镜像来源：$IMAGE"
-    echo "按所选镜像来源直接更新，保留端口、环境变量与数据，采用新镜像默认启动配置。"
+    echo "将网页绑定设为 $bind；保留原端口、环境变量与数据，采用新镜像默认启动配置。"
     echo "不创建配置备份、数据快照或回滚容器；更新失败需手动处理。请勿并发更新/卸载。"
     confirm || { echo "已取消"; return 0; }
-    engine update
+    engine update "$bind"
 }
 uninstall_app() {
     require_docker || return 1
@@ -727,9 +734,12 @@ def update():
     validate(x)
     docker('pull', image)
     target = json.loads(docker('image', 'inspect', image))[0]['Id']
-    if target == x['Image']:
+    primary = x['HostConfig']['PortBindings']['3000/tcp']
+    if bind not in ('127.0.0.1', '0.0.0.0') or len(primary) != 1:
+        raise RuntimeError('绑定地址无效或 API 端口存在多个映射，未替换容器')
+    if target == x['Image'] and primary[0]['HostIp'] == bind:
         record(x)
-        print('API 实际镜像已一致，无需重建。'); return
+        print('API 镜像与绑定地址已一致，无需重建。'); return
     cfg, hc = x['Config'], x['HostConfig']
     with tempfile.TemporaryDirectory(prefix='openlist-api-update-', dir='/run') as tmp:
         env = Path(tmp) / 'runtime.env'
@@ -743,7 +753,7 @@ def update():
         for mount in hc.get('Binds') or []: args += ['-v', mount]
         for p, bindings in (hc.get('PortBindings') or {}).items():
             for b in bindings or []:
-                ip = b['HostIp']; ip = '[' + ip + ']' if ':' in ip else ip
+                ip = bind if p == '3000/tcp' else b['HostIp']; ip = '[' + ip + ']' if ':' in ip else ip
                 args += ['-p', (ip + ':' if ip else '') + b['HostPort'] + ':' + p]
         for k, v in (cfg.get('Labels') or {}).items(): args += ['--label', k + '=' + v]
         lc = hc['LogConfig']; args += ['--log-driver', lc['Type']]
@@ -757,7 +767,7 @@ def update():
             record(inspect(new))
             if x['State']['Running']:
                 docker('start', new); ready(new)
-            print('API 直接更新完成；环境、端口、挂载保留，未创建备份/回滚容器。')
+            print(f'API 更新完成，绑定：{bind}；保留原端口、环境和挂载。')
             addresses()
         except BaseException:
             if not removed: docker('rm', '-f', new)
@@ -818,15 +828,19 @@ install_api_custom() {
     install_api_official
 }
 update_api_official() {
+    local bind
+    IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' bind || return 1
+    bind=${bind:-127.0.0.1}
+    [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { echo '绑定地址无效。' >&2; return 1; }
     require_docker || return 1
     if [ ! -d "$API_APP_DIR" ] || ! docker container inspect "$API_NAME" >/dev/null 2>&1; then
         echo "API 服务尚未完整安装，请先选择 21 官方安装或 31 自定义安装，再使用 22/32 更新。"
         return 1
     fi
-    echo "仅更新独立 API 服务，镜像来源：$API_IMAGE；保留环境、端口和挂载。"
+    echo "仅更新独立 API 服务，镜像来源：$API_IMAGE；绑定 $bind，保留环境、原端口和挂载。"
     echo "采用新镜像默认启动配置，不备份/自动回滚；请勿并发操作。"
     confirm || { echo "已取消"; return 0; }
-    api_engine update
+    api_engine update "$bind"
 }
 update_api_custom() {
     local API_IMAGE=zaixiangjian/openlist-api-server:latest

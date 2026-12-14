@@ -199,7 +199,7 @@ services:
     container_name: dujiao-next-proxy
     restart: unless-stopped
     ports:
-      - "${APP_PORT}:80"
+      - "${DUJIAO_HOST_BIND:+${DUJIAO_HOST_BIND}:}${APP_PORT}:80"
     volumes:
       - ./data/admin-assets/dujiao-next-proxy.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
@@ -333,12 +333,14 @@ write_env_file() {
   local admin_user="$3"
   local admin_pass="$4"
   local redis_pass="$5"
+  local bind="$6"
 
   cat > "${APP_DIR}/${ENV_FILE}" <<EOF
 IMAGE_REPO=${image_repo}
 TAG=latest
 TZ=Asia/Shanghai
 APP_PORT=${app_port}
+DUJIAO_HOST_BIND=${bind}
 DJ_DEFAULT_ADMIN_USERNAME=${admin_user}
 DJ_DEFAULT_ADMIN_PASSWORD=${admin_pass}
 REDIS_PASSWORD=${redis_pass}
@@ -454,6 +456,10 @@ install_dujiao() {
   local image_repo="${1:-${CUSTOM_IMAGE_REPO}}"
   local mode_name="${2:-镜像}"
   require_root
+  local bind
+  IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' bind || return 1
+  bind=${bind:-127.0.0.1}
+  [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { error '绑定地址无效。'; return 1; }
   install_docker
 
   local app_port admin_path admin_user admin_pass redis_pass app_secret jwt_secret user_jwt_secret
@@ -472,6 +478,11 @@ install_dujiao() {
       else
         sed -i "1iIMAGE_REPO=${image_repo}" "${APP_DIR}/${ENV_FILE}"
       fi
+      if grep -q '^DUJIAO_HOST_BIND=' "${APP_DIR}/${ENV_FILE}"; then
+        sed -i "s/^DUJIAO_HOST_BIND=.*/DUJIAO_HOST_BIND=${bind}/" "${APP_DIR}/${ENV_FILE}" || return 1
+      else
+        printf '\nDUJIAO_HOST_BIND=%s\n' "$bind" >> "${APP_DIR}/${ENV_FILE}" || return 1
+      fi
     else
       read -r -p "请输入公网访问端口 [默认: ${DEFAULT_PORT}]: " app_port
       app_port="${app_port:-${DEFAULT_PORT}}"
@@ -479,7 +490,7 @@ install_dujiao() {
       admin_user="${admin_user:-admin}"
       admin_pass="$(prompt_admin_password)"
       redis_pass="$(rand_hex)"
-      write_env_file "${image_repo}" "${app_port}" "${admin_user}" "${admin_pass}" "${redis_pass}"
+      write_env_file "${image_repo}" "${app_port}" "${admin_user}" "${admin_pass}" "${redis_pass}" "$bind"
     fi
   else
     read -r -p "请输入公网访问端口 [默认: ${DEFAULT_PORT}]: " app_port
@@ -501,7 +512,7 @@ install_dujiao() {
     user_jwt_secret="$(rand_hex)"
 
     ensure_dirs
-    write_env_file "${image_repo}" "${app_port}" "${admin_user}" "${admin_pass}" "${redis_pass}"
+    write_env_file "${image_repo}" "${app_port}" "${admin_user}" "${admin_pass}" "${redis_pass}" "$bind"
     write_config_file "${redis_pass}" "${app_secret}" "${jwt_secret}" "${user_jwt_secret}" "${admin_path}"
     write_compose_file
   fi
@@ -518,8 +529,8 @@ install_dujiao() {
   admin_path="$(grep -E '^web:[[:space:]]*$|^[[:space:]]*admin_path:' "${APP_DIR}/${CONFIG_FILE}" 2>/dev/null | awk -F': ' '/admin_path:/ {gsub(/"/, "", $2); print $2; exit}' || true)"
   admin_user="$(grep -E '^DJ_DEFAULT_ADMIN_USERNAME=' "${APP_DIR}/${ENV_FILE}" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
   admin_pass="$(grep -E '^DJ_DEFAULT_ADMIN_PASSWORD=' "${APP_DIR}/${ENV_FILE}" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
-  echo "访问地址：http://服务器IP:${app_port:-${DEFAULT_PORT}}"
-  [ -n "${admin_path}" ] && echo "后台路径：http://服务器IP:${app_port:-${DEFAULT_PORT}}${admin_path}"
+  echo "访问地址：http://${bind/0.0.0.0/服务器IP}:${app_port:-${DEFAULT_PORT}}"
+  [ -n "${admin_path}" ] && echo "后台路径：http://${bind/0.0.0.0/服务器IP}:${app_port:-${DEFAULT_PORT}}${admin_path}"
   [ -n "${admin_user}" ] && echo "默认管理员账号：${admin_user}"
   [ -n "${admin_pass}" ] && echo "默认管理员密码：${admin_pass}"
   echo "安装目录：${APP_DIR}"
@@ -531,6 +542,10 @@ install_dujiao() {
 update_dujiao() {
   local image_repo="${1:-}"
   require_root
+  local bind
+  IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' bind || return 1
+  bind=${bind:-127.0.0.1}
+  [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { error '绑定地址无效。'; return 1; }
   install_docker
   if [ ! -f "${APP_DIR}/${COMPOSE_SQLITE}" ]; then
     error "未找到 ${APP_DIR}/${COMPOSE_SQLITE}，请先安装"
@@ -548,8 +563,17 @@ update_dujiao() {
   cd "${APP_DIR}"
   local dc
   dc="$(compose_cmd)"
+  if grep -Fq '      - "${APP_PORT}:80"' "$COMPOSE_SQLITE"; then
+    sed -i 's/^      - "${APP_PORT}:80"$/      - "${DUJIAO_HOST_BIND:+${DUJIAO_HOST_BIND}:}${APP_PORT}:80"/' "$COMPOSE_SQLITE" || return 1
+  fi
+  grep -Fq '      - "${DUJIAO_HOST_BIND:+${DUJIAO_HOST_BIND}:}${APP_PORT}:80"' "$COMPOSE_SQLITE" || { error '无法识别宿主机端口映射，未更新。'; return 1; }
   ${dc} --env-file "${ENV_FILE}" -f "${COMPOSE_SQLITE}" pull || { dujiao_proxy_manual_hint; return 1; }
-  ${dc} --env-file "${ENV_FILE}" -f "${COMPOSE_SQLITE}" up -d || { dujiao_proxy_manual_hint; return 1; }
+  DUJIAO_HOST_BIND="$bind" ${dc} --env-file "${ENV_FILE}" -f "${COMPOSE_SQLITE}" up -d || { dujiao_proxy_manual_hint; return 1; }
+  if grep -q '^DUJIAO_HOST_BIND=' "${APP_DIR}/${ENV_FILE}"; then
+    sed -i "s/^DUJIAO_HOST_BIND=.*/DUJIAO_HOST_BIND=${bind}/" "${APP_DIR}/${ENV_FILE}" || return 1
+  else
+    printf '\nDUJIAO_HOST_BIND=%s\n' "$bind" >> "${APP_DIR}/${ENV_FILE}" || return 1
+  fi
   dujiao_sync_trusted_proxies || { dujiao_proxy_manual_hint; return 1; }
   success "更新完成"
 }

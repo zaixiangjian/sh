@@ -84,6 +84,7 @@ install_docker() {
 write_compose() {
   local image="${1:-${OFFICIAL_IMAGE}}"
   local port="${2:-${DEFAULT_PORT}}"
+  local bind="$3"
   mkdir -p "${APP_DIR}/data"
   cat > "${APP_DIR}/${COMPOSE_FILE}" <<EOF
 services:
@@ -94,7 +95,7 @@ services:
     environment:
       EPUSDT_CONFIG: /data/.env
     ports:
-      - "0.0.0.0:${port}:8000"
+      - "${bind}:${port}:8000"
     volumes:
       - ./data:/data
 EOF
@@ -123,6 +124,10 @@ show_status() {
 install_app() {
   local image="${1:-${OFFICIAL_IMAGE}}"
   require_root
+  local bind
+  IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' bind || return 1
+  bind=${bind:-127.0.0.1}
+  [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { error '绑定地址无效。'; return 1; }
   install_docker
 
   local port
@@ -142,7 +147,7 @@ install_app() {
     return 1
   fi
 
-  write_compose "${image}" "${port}"
+  write_compose "${image}" "${port}" "$bind"
   cd "${APP_DIR}"
   local dc
   dc="$(compose_cmd)"
@@ -151,7 +156,7 @@ install_app() {
 
   success "GMPay / Epusdt 安装/启动完成"
   echo
-  echo "访问地址：http://服务器IP:${port}"
+  echo "访问地址：http://${bind/0.0.0.0/服务器IP}:${port}"
   echo "安装目录：${APP_DIR}"
   echo "配置文件：${APP_DIR}/data/.env"
   echo "重要：Docker 安装向导里的 http_bind_addr 请设置为 0.0.0.0，不要用 127.0.0.1。"
@@ -182,17 +187,42 @@ PY2
 update_app() {
   local image="${1:-${OFFICIAL_IMAGE}}"
   require_root
+  local bind old_ports new_ports
+  if [ "${2:-}" != restore ]; then
+    IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' bind || return 1
+    bind=${bind:-127.0.0.1}
+    [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { error '绑定地址无效。'; return 1; }
+  else
+    bind=
+  fi
   install_docker
   if [ ! -f "${APP_DIR}/${COMPOSE_FILE}" ]; then
     error "未找到 ${APP_DIR}/${COMPOSE_FILE}，请先安装"
     return 1
   fi
-  set_compose_image "${image}"
-  cd "${APP_DIR}"
+  cd "${APP_DIR}" || return 1
+  if [ -z "$bind" ]; then
+    set_compose_image "$image" || return 1
+    local restore_dc
+    restore_dc=$(compose_cmd) || return 1
+    ${restore_dc} -f "$COMPOSE_FILE" pull && ${restore_dc} -f "$COMPOSE_FILE" up -d || return 1
+    success "更新完成"
+    return 0
+  fi
+  old_ports=$(grep -Ex '[[:blank:]]*-[[:blank:]]+"(127\.0\.0\.1:|0\.0\.0\.0:)?[0-9]+:8000"' "$COMPOSE_FILE") || return 1
+  [[ $old_ports != *$'\n'* ]] || return 1
+  new_ports=$(printf '%s\n' "$old_ports" | sed -E "s/\"((127\.0\.0\.1|0\.0\.0\.0):)?/\"${bind}:/")
+  set_compose_image "${image}" || return 1
   local dc
-  dc="$(compose_cmd)"
-  ${dc} -f "${COMPOSE_FILE}" pull
-  ${dc} -f "${COMPOSE_FILE}" up -d
+  dc="$(compose_cmd)" || return 1
+  ${dc} -f "${COMPOSE_FILE}" pull || return 1
+  local staged
+  staged=$(mktemp -- .compose-bind.XXXXXX) || return 1
+  if ! awk -v old="$old_ports" -v new="$new_ports" '$0==old {$0=new} {print}' "$COMPOSE_FILE" > "$staged" ||
+     ! ${dc} -f "$staged" up -d || ! chmod --reference="$COMPOSE_FILE" "$staged" || ! mv -T -- "$staged" "$COMPOSE_FILE"; then
+    rm -f -- "$staged"
+    return 1
+  fi
   success "更新完成"
 }
 
@@ -375,7 +405,7 @@ restore_custom_app() {
   restore_app
   if [ -f "${APP_DIR}/${COMPOSE_FILE}" ]; then
     warn "恢复完成，切换为 ${CUSTOM_IMAGE} 并按 2 更新/启动流程启动..."
-    update_app "${CUSTOM_IMAGE}"
+    update_app "${CUSTOM_IMAGE}" restore
   fi
 }
 

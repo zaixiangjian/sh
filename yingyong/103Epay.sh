@@ -638,9 +638,11 @@ EOF
 
 write_env() {
   local port="$1"
+  local bind="$2"
   if [ ! -f "${APP_DIR}/.env" ]; then
     cat > "${APP_DIR}/.env" <<EOF
 APP_PORT=${port}
+EPAY_HOST_BIND=${bind}
 MYSQL_DATABASE=epay
 MYSQL_USER=epay
 MYSQL_PASSWORD=$(random_hex)
@@ -652,6 +654,11 @@ EOF
       sed -i "s/^APP_PORT=.*/APP_PORT=${port}/" "${APP_DIR}/.env"
     else
       echo "APP_PORT=${port}" >> "${APP_DIR}/.env"
+    fi
+    if grep -q '^EPAY_HOST_BIND=' "${APP_DIR}/.env"; then
+      sed -i "s/^EPAY_HOST_BIND=.*/EPAY_HOST_BIND=${bind}/" "${APP_DIR}/.env"
+    else
+      printf '\nEPAY_HOST_BIND=%s\n' "$bind" >> "${APP_DIR}/.env"
     fi
   fi
   chmod 600 "${APP_DIR}/.env"
@@ -951,7 +958,7 @@ services:
     depends_on:
       - php
     ports:
-      - "0.0.0.0:\${APP_PORT}:80"
+      - "\${EPAY_HOST_BIND:-0.0.0.0}:\${APP_PORT}:80"
     volumes:
       - ./html:/var/www/html
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
@@ -1296,7 +1303,7 @@ install_app_impl() {
     quarantine_epay_webroot_zips "${HTML_DIR}" || return 1
   fi
 
-  write_env "${port}" || return 1
+  write_env "${port}" "$EPAY_INSTALL_BIND" || return 1
   write_dockerfile || return 1
   write_dockerignore || return 1
   write_nginx_conf || return 1
@@ -1317,8 +1324,8 @@ install_app_impl() {
 
   success "Epay 安装/启动完成"
   echo
-  echo "访问地址：http://服务器IP:${port}"
-  echo "安装向导：http://服务器IP:${port}/install/"
+  echo "访问地址：http://${EPAY_INSTALL_BIND/0.0.0.0/服务器IP}:${port}"
+  echo "安装向导：http://${EPAY_INSTALL_BIND/0.0.0.0/服务器IP}:${port}/install/"
   echo "数据库地址：mysql"
   echo "数据库端口：3306"
   echo "数据库名：$(grep '^MYSQL_DATABASE=' .env | cut -d= -f2-)"
@@ -1336,6 +1343,11 @@ update_app_impl() {
   if [ ! -f "${APP_DIR}/.env" ] || [ ! -f "${APP_DIR}/${COMPOSE_FILE}" ]; then
     error "未找到已安装配置，请先执行安装"
     return 1
+  fi
+  if grep -q '^EPAY_HOST_BIND=' "${APP_DIR}/.env"; then
+    sed -i "s/^EPAY_HOST_BIND=.*/EPAY_HOST_BIND=${EPAY_UPDATE_BIND}/" "${APP_DIR}/.env" || return 1
+  else
+    printf '\nEPAY_HOST_BIND=%s\n' "$EPAY_UPDATE_BIND" >> "${APP_DIR}/.env" || return 1
   fi
   if [ "${mode}" = "image" ]; then
     seed_html_from_image || return 1
@@ -1824,7 +1836,10 @@ app_transaction() (
 install_app() {
   local mode="${1:-source}"
   require_root || return 1
-  local port
+  local port bind
+  IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' bind || return 1
+  bind=${bind:-127.0.0.1}
+  [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { error '绑定地址无效。'; return 1; }
   if [ -f "${APP_DIR}/${COMPOSE_FILE}" ]; then
     warn "检测到 ${APP_DIR} 已存在，安装操作将保留现有源码、数据库和配置并重建/启动服务。"
     read -r -p "是否继续？[Y/n]: " yn
@@ -1842,11 +1857,15 @@ install_app() {
   fi
 
 
-  EPAY_INSTALL_PORT="$port" app_transaction install "$mode"
+  EPAY_INSTALL_PORT="$port" EPAY_INSTALL_BIND="$bind" app_transaction install "$mode"
 }
 
 update_app() {
-  app_transaction update "${1:-source}"
+  local bind
+  IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' bind || return 1
+  bind=${bind:-127.0.0.1}
+  [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { error '绑定地址无效。'; return 1; }
+  EPAY_UPDATE_BIND="$bind" app_transaction update "${1:-source}"
 }
 
 prune_epay_build_context() {

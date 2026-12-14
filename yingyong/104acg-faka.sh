@@ -131,6 +131,7 @@ write_env() {
   mkdir -p "${APP_DIR}"
   cat > "${APP_DIR}/.env" <<EOF
 ACG_HTTP_PORT=${port}
+ACG_HOST_BIND=$2
 EOF
 }
 
@@ -193,7 +194,7 @@ ${app_image_block}
       redis:
         condition: service_started
     ports:
-      - "\${ACG_HTTP_PORT:-8080}:80"
+      - "\${ACG_HOST_BIND:+\${ACG_HOST_BIND}:}\${ACG_HTTP_PORT:-8080}:80"
     environment:
       TZ: Asia/Shanghai
       ACG_DB_HOST: mysql
@@ -522,8 +523,20 @@ supplement_pay_plugins() {
   chown -R 33:33 "${DATA_DIR}/pay" 2>/dev/null || true
 }
 
+prompt_bind_address() {
+  local bind
+  IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' bind || return 1
+  bind=${bind:-127.0.0.1}
+  case "$bind" in
+    127.0.0.1|0.0.0.0) printf '%s\n' "$bind" ;;
+    *) echo '绑定地址无效。' >&2; return 1 ;;
+  esac
+}
+
 image_install_acg() {
   require_root
+  local bind
+  bind=$(prompt_bind_address) || return 1
   install_docker
 
   local port
@@ -543,7 +556,7 @@ image_install_acg() {
     return 1
   fi
 
-  write_env "${port}"
+  write_env "${port}" "$bind"
   prepare_bind_mounts
   write_compose image
   compose_up_build image
@@ -554,7 +567,7 @@ image_install_acg() {
   success "ACG-Faka 镜像安装/启动完成"
   echo
   echo "镜像：${PUBLISH_IMAGE}:latest"
-  echo "访问地址：http://服务器IP:${port}"
+  echo "访问地址：http://${bind/0.0.0.0/服务器IP}:${port}"
   echo "安装目录：${APP_DIR}"
   echo "数据目录：${DATA_DIR}"
   echo "支付插件目录：${DATA_DIR}/pay"
@@ -562,8 +575,19 @@ image_install_acg() {
   echo "Redis目录：${REDIS_DIR}（${REDIS_IMAGE}）"
 }
 
+save_acg_bind() {
+  local env_file="${APP_DIR}/.env"
+  if grep -qs '^ACG_HOST_BIND=' "$env_file"; then
+    sed -i "s/^ACG_HOST_BIND=.*/ACG_HOST_BIND=$1/" "$env_file"
+  else
+    printf '\nACG_HOST_BIND=%s\n' "$1" >> "$env_file"
+  fi
+}
+
 image_update_acg() {
   require_root
+  local bind=
+  if [ "${1:-}" != restore ]; then bind=$(prompt_bind_address) || return 1; fi
   install_docker
   if [ ! -f "${APP_DIR}/${COMPOSE_FILE}" ]; then
     error "未找到 ${APP_DIR}/${COMPOSE_FILE}，请先安装"
@@ -574,8 +598,13 @@ image_update_acg() {
   cd "${APP_DIR}"
   local dc
   dc="$(compose_cmd)"
-  ${dc} --env-file .env -f "${COMPOSE_FILE}" pull app
-  ${dc} --env-file .env -f "${COMPOSE_FILE}" up -d
+  ${dc} --env-file .env -f "${COMPOSE_FILE}" pull app || return 1
+  if [ -n "$bind" ]; then
+    ACG_HOST_BIND="$bind" ${dc} --env-file .env -f "${COMPOSE_FILE}" up -d || return 1
+    save_acg_bind "$bind" || return 1
+  else
+    ${dc} --env-file .env -f "${COMPOSE_FILE}" up -d || return 1
+  fi
   supplement_pay_plugins
   fix_favicon_link
   patch_logo_upload_js_container
@@ -776,6 +805,8 @@ docker_push_image() {
 
 source_install_acg() {
   require_root
+  local bind
+  bind=$(prompt_bind_address) || return 1
   install_docker
   ensure_git
 
@@ -798,7 +829,7 @@ source_install_acg() {
     return 1
   fi
 
-  write_env "${port}"
+  write_env "${port}" "$bind"
   prepare_bind_mounts
   patch_logo_upload_js_source
   write_compose source
@@ -809,7 +840,7 @@ source_install_acg() {
 
   success "ACG-Faka 安装/启动完成"
   echo
-  echo "访问地址：http://服务器IP:${port}"
+  echo "访问地址：http://${bind/0.0.0.0/服务器IP}:${port}"
   echo "安装目录：${APP_DIR}"
   echo "源码目录：${SOURCE_DIR}"
   echo "数据目录：${DATA_DIR}"
@@ -824,6 +855,8 @@ source_install_acg() {
 
 source_update_acg() {
   require_root
+  local bind=
+  if [ "${1:-}" != restore ]; then bind=$(prompt_bind_address) || return 1; fi
   install_docker
   ensure_git
   ensure_source
@@ -838,7 +871,12 @@ source_update_acg() {
   local dc
   dc="$(compose_cmd)"
   ${dc} --env-file .env -f "${COMPOSE_FILE}" pull --ignore-buildable || true
-  ${dc} --env-file .env -f "${COMPOSE_FILE}" up -d --build
+  if [ -n "$bind" ]; then
+    ACG_HOST_BIND="$bind" ${dc} --env-file .env -f "${COMPOSE_FILE}" up -d --build || return 1
+    save_acg_bind "$bind" || return 1
+  else
+    ${dc} --env-file .env -f "${COMPOSE_FILE}" up -d --build || return 1
+  fi
   supplement_pay_plugins
   fix_favicon_link
   patch_logo_upload_js_container
@@ -1005,14 +1043,14 @@ restore_acg() {
 
   if [ "${restore_mode}" = "image" ]; then
     warn "恢复完成，按 2 镜像更新/启动流程启动服务..."
-    image_update_acg
+    image_update_acg restore || return 1
   elif [ "${restore_mode}" = "source" ]; then
     warn "恢复完成，按 12 源码更新/启动流程启动服务..."
     if [ -d "${SOURCE_DIR}" ] && [ ! -d "${SOURCE_DIR}/.git" ]; then
       warn "备份不包含 source/.git，保留恢复出的源码目录并重新拉取源码..."
       mv "${SOURCE_DIR}" "${SOURCE_DIR}.before_git_restore_${ts}"
     fi
-    source_update_acg
+    source_update_acg restore || return 1
   else
     start_stack
   fi

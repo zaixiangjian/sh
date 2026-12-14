@@ -123,7 +123,7 @@ write_default_env_if_missing() {
     ensure_dirs
     if [ ! -f "$ENV_FILE" ]; then
         local ip
-        ip=$(get_ip)
+        if [ "${1:-}" = 127.0.0.1 ]; then ip=127.0.0.1; else ip=$(get_ip); fi
         cat > "$ENV_FILE" <<EOF
 # Open WebUI 配置文件，由 /root/open-webui.sh 管理
 # Open WebUI 默认配置
@@ -143,15 +143,20 @@ read_env_value() {
 }
 
 run_container() {
+    local bind="${1:-}"
     ensure_dirs
-    write_default_env_if_missing
+    if [ -z "$bind" ] && [ -f "$BASE_DIR/.host-bind" ]; then
+        bind=$(<"$BASE_DIR/.host-bind")
+        [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { echo '已保存的绑定地址无效。' >&2; return 1; }
+    fi
+    write_default_env_if_missing "$bind" || return 1
 
     docker rm -f "$APP_NAME" >/dev/null 2>&1 || true
 
     docker run -d \
         --name "$APP_NAME" \
         --restart always \
-        -p "${HOST_PORT}:${CONTAINER_PORT}" \
+        -p "${bind:+$bind:}${HOST_PORT}:${CONTAINER_PORT}" \
         --env-file "$ENV_FILE" \
         -v "${DATA_DIR}:/app/backend/data" \
         "$IMAGE"
@@ -162,9 +167,13 @@ install_app() {
     echo "▶️ 安装 Open WebUI"
     echo -e "${green}================================${plain}"
 
+    local bind
+    IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' bind || return 1
+    bind=${bind:-127.0.0.1}
+    [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { echo '绑定地址无效。' >&2; return 1; }
     install_docker || { pause; return 1; }
     ensure_dirs
-    write_default_env_if_missing
+    write_default_env_if_missing "$bind" || return 1
 
     if container_exists; then
         echo -e "${yellow}检测到 open-webui 容器已存在，将按当前配置重建容器，数据目录保留：${DATA_DIR}${plain}"
@@ -173,10 +182,12 @@ install_app() {
     echo -e "${yellow}正在拉取镜像：${IMAGE}${plain}"
     docker pull "$IMAGE" || { echo -e "${red}镜像拉取失败。${plain}"; pause; return 1; }
 
-    if run_container; then
+    if run_container "$bind"; then
+        printf '%s\n' "$bind" > "$BASE_DIR/.host-bind" || return 1
         local ip url
-        ip=$(get_ip)
+        if [ "$bind" = 127.0.0.1 ]; then ip=$bind; else ip=$(get_ip); fi
         url=$(read_env_value WEBUI_URL)
+        [ "$bind" != 127.0.0.1 ] || url="http://127.0.0.1:${HOST_PORT}"
         echo -e "${green}Open WebUI 安装完成。${plain}"
         echo -e "访问地址：${green}${url:-http://${ip:-服务器IP}:${HOST_PORT}}${plain}"
         echo "数据目录：${DATA_DIR}"
@@ -193,16 +204,23 @@ update_app() {
     echo "▶️ 更新 Open WebUI"
     echo -e "${green}================================${plain}"
 
+    local bind
+    IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' bind || return 1
+    bind=${bind:-127.0.0.1}
+    [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { echo '绑定地址无效。' >&2; return 1; }
     install_docker || { pause; return 1; }
-    write_default_env_if_missing
+    write_default_env_if_missing "$bind" || return 1
 
     echo -e "${yellow}正在拉取最新镜像...${plain}"
     docker pull "$IMAGE" || { echo -e "${red}镜像拉取失败。${plain}"; pause; return 1; }
 
-    if run_container; then
+    if run_container "$bind"; then
+        printf '%s\n' "$bind" > "$BASE_DIR/.host-bind" || return 1
         echo -e "${green}Open WebUI 已更新并重启。${plain}"
     else
         echo -e "${red}更新后启动失败，请查看日志：docker logs open-webui${plain}"
+        pause
+        return 1
     fi
     pause
 }
