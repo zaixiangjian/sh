@@ -107,6 +107,14 @@ resolve_volume_name() {
 # ==============================
 
 install_app() {
+    local bind
+    IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' bind || return 1
+    bind=${bind:-127.0.0.1}
+    [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { echo '绑定地址无效。' >&2; return 1; }
+    if [ -f "$APP_DIR/docker-compose.yml" ] || [ -f "$APP_DIR/.env" ]; then
+        echo '已有安装配置，请使用更新；不会覆盖现有数据库密码或绑定地址。' >&2
+        return 1
+    fi
     mkdir -p "$APP_DIR"
     cd "$APP_DIR" || exit
 
@@ -135,7 +143,7 @@ services:
     container_name: sub2api
     restart: unless-stopped
     ports:
-      - "${APP_PORT}:8080"
+      - "${bind}:${APP_PORT}:8080"
     environment:
       - AUTO_SETUP=true
       - DATABASE_HOST=postgres
@@ -195,7 +203,7 @@ EOF
 
     echo ""
     echo "安装完成"
-    echo "访问地址: http://$(hostname -I | awk '{print $1}'):${APP_PORT}"
+    echo "访问地址: http://${bind/0.0.0.0/服务器IP}:${APP_PORT}"
     echo "---------------------------------------------------------"
     echo "容器地址是8080"
     echo "---------------------------------------------------------"
@@ -209,9 +217,23 @@ EOF
 # ==============================
 
 update_app() {
-    cd "$APP_DIR" || exit
-    docker compose pull 2>/dev/null || docker-compose pull
-    docker compose up -d 2>/dev/null || docker-compose up -d
+    local bind old_ports new_ports staged
+    IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' bind || return 1
+    bind=${bind:-127.0.0.1}
+    [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { echo '绑定地址无效。' >&2; return 1; }
+    cd "$APP_DIR" || return 1
+    old_ports=$(grep -Ex '[[:blank:]]*-[[:blank:]]+"(127\.0\.0\.1:|0\.0\.0\.0:)?[0-9]+:8080"' docker-compose.yml) || return 1
+    [[ $old_ports != *$'\n'* ]] || return 1
+    new_ports=$(printf '%s\n' "$old_ports" | sed -E "s/\"((127\.0\.0\.1|0\.0\.0\.0):)?/\"${bind}:/")
+    local -a dc=(docker compose)
+    docker compose version >/dev/null 2>&1 || dc=(docker-compose)
+    "${dc[@]}" pull || return 1
+    staged=$(mktemp -- .compose-bind.XXXXXX) || return 1
+    if ! awk -v old="$old_ports" -v new="$new_ports" '$0==old {$0=new} {print}' docker-compose.yml > "$staged" ||
+       ! "${dc[@]}" -f "$staged" up -d || ! chmod --reference=docker-compose.yml "$staged" || ! mv -T -- "$staged" docker-compose.yml; then
+        rm -f -- "$staged"
+        return 1
+    fi
     echo "更新完成"
 }
 

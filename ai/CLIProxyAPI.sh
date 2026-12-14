@@ -7,18 +7,67 @@ APP_DIR="/home/docker/CLIProxyAPI"
 BACKUP_DIR="/home/备份/CLIProxyAPI"
 PORT="8317"
 
+app_management_url() {
+    local host=你的IP
+    if [ -f "$APP_DIR/.host-bind" ] && [ "$(<"$APP_DIR/.host-bind")" = 127.0.0.1 ]; then
+        host=127.0.0.1
+    fi
+    printf 'http://%s:%s/management.html\n' "$host" "$PORT"
+}
+
+app_compose() (
+    cd "$APP_DIR" || exit 1
+    if [ -z "${CLI_UPDATE_BIND:-}" ] && [ ! -e .host-bind ]; then
+        docker compose "$@"
+        exit $?
+    fi
+    local bind file override
+    bind=${CLI_UPDATE_BIND:-}
+    [ -n "$bind" ] || bind=$(<.host-bind)
+    [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { echo '已保存的绑定地址无效。' >&2; exit 1; }
+    file=$(mktemp) || exit 1
+    trap 'rm -f -- "$file"' EXIT
+    # Render a temporary Compose file without changing the Git checkout or OAuth ports.
+    awk -v bind="$bind" -v port="$PORT" '
+        $0 ~ ("^[[:space:]]*-[[:space:]]*\"?" port ":" port "\"?[[:space:]]*$") {
+            sub(port ":" port, bind ":" port ":" port); ++n
+        }
+        { print }
+        END { if (n != 1) exit 1 }
+    ' docker-compose.yml > "$file" || { echo '未找到唯一的 HTTP 端口映射，已停止操作。' >&2; exit 1; }
+    local -a args=(--project-directory "$APP_DIR" -f "$file")
+    for override in compose.override.yaml compose.override.yml docker-compose.override.yml docker-compose.override.yaml; do
+        if [ -f "$override" ]; then
+            args+=(-f "$APP_DIR/$override")
+            docker compose "${args[@]}" config --format json | python3 -c '
+import json, sys
+ports = json.load(sys.stdin)["services"]["cli-proxy-api"].get("ports", [])
+port, bind = sys.argv[1:]
+m = [p for p in ports if str(p.get("target")) == port]
+sys.exit(0 if len(m) == 1 and str(m[0].get("published")) == port and m[0].get("host_ip") == bind else 1)
+' "$PORT" "$bind" || { echo 'Compose 覆盖文件与所选绑定冲突，已停止操作。' >&2; exit 1; }
+            break
+        fi
+    done
+    docker compose "${args[@]}" "$@"
+)
+
 install_app() {
 
     echo
     echo "开始安装 ${APP_NAME}"
     echo
 
+    local bind
+    IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' bind || return 1
+    bind=${bind:-127.0.0.1}
+    [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { echo '绑定地址无效。' >&2; return 1; }
     mkdir -p "$APP_DIR"
 
     cd "$APP_DIR"
 
     if [ ! -f docker-compose.yml ]; then
-        git clone https://github.com/router-for-me/CLIProxyAPI.git .
+        git clone https://github.com/router-for-me/CLIProxyAPI.git . || return 1
     fi
 
     cp -n config.example.yaml config.yaml
@@ -32,13 +81,14 @@ install_app() {
     s/^(\s*)secret-key:\s*""\s*$/\1secret-key: "'"$KEY"'"/
     ' config.yaml
 
-    docker compose up -d
+    printf '%s\n' "$bind" > .host-bind || return 1
+    app_compose up -d || return 1
 
     echo
     echo "=================================="
     echo "安装完成"
     echo "WebUI:"
-    echo "http://你的IP:${PORT}/management.html"
+    echo "http://${bind/0.0.0.0/你的IP}:${PORT}/management.html"
     echo "=================================="
     echo
 }
@@ -49,6 +99,10 @@ update_app() {
     echo "更新 ${APP_NAME}"
     echo
 
+    local bind
+    IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' bind || return 1
+    bind=${bind:-127.0.0.1}
+    [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { echo '绑定地址无效。' >&2; return 1; }
     if [ ! -d "$APP_DIR" ]; then
         echo "未安装"
         return
@@ -56,13 +110,11 @@ update_app() {
 
     cd "$APP_DIR"
 
-    docker compose down || true
-
-    git pull
-
-    docker compose pull
-
-    docker compose up -d
+    app_compose config --quiet || return 1
+    git pull || return 1
+    CLI_UPDATE_BIND="$bind" app_compose pull || return 1
+    CLI_UPDATE_BIND="$bind" app_compose up -d || return 1
+    printf '%s\n' "$bind" > .host-bind || return 1
 
     echo
     echo "更新完成"
@@ -92,7 +144,7 @@ backup_app() {
 
         echo "停止容器..."
         cd "$APP_DIR"
-        docker compose down || true
+        app_compose down || true
         sleep 2
     fi
 
@@ -102,7 +154,7 @@ backup_app() {
     if [ "$WAS_RUNNING" = "yes" ] && [ -f "$APP_DIR/docker-compose.yml" ]; then
         echo "启动容器..."
         cd "$APP_DIR"
-        docker compose up -d
+        app_compose up -d || return 1
     fi
 
     if [ $TAR_STATUS -ne 0 ]; then
@@ -188,7 +240,7 @@ restore_app() {
 
         echo "停止容器..."
 
-        docker compose down || true
+        app_compose down || true
 
         echo "删除旧目录..."
 
@@ -212,13 +264,13 @@ restore_app() {
 
     cd "$APP_DIR"
 
-    docker compose up -d
+    app_compose up -d || return 1
 
     echo
     echo "=================================="
     echo "恢复完成"
     echo "WebUI:"
-    echo "http://你的IP:${PORT}/management.html"
+    echo "$(app_management_url)"
     echo "=================================="
     echo
 }
@@ -243,7 +295,7 @@ uninstall_app() {
 
     cd "$APP_DIR"
 
-    docker compose down --rmi all --volumes || true
+    app_compose down --rmi all --volumes || true
 
     cd /home/docker
 
@@ -810,7 +862,7 @@ show_menu() {
     echo "=================================="
     named_summary all
     echo "默认访问端口：${PORT}"
-    echo "管理页面：http://你的IP:${PORT}/management.html"
+    echo "管理页面：$(app_management_url)"
     echo "------------------------"
     echo "1. 安装"
     echo "2. 更新"
