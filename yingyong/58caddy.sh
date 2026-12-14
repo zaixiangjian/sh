@@ -4,10 +4,13 @@
 # 基础配置
 # ======================================================
 CONFIG_FILE="/etc/caddy/Caddyfile"
-BACKUP_DIR="/home/caddy"
-BACKUP_FILE="$BACKUP_DIR/caddy_backup.tar.gz"
+BACKUP_DIR="/home/web"
+RESTORE_DIRS=("/home" "/root" "$BACKUP_DIR")
+BACKUP_KEEP=3
 CADDY_DATA_DIR="/var/lib/caddy/.local/share/caddy"
 CADDY_BIN="/usr/bin/caddy"
+CADDY_STATE_DIR="/var/lib/caddy"
+CADDY_UNIT_FILE="/etc/systemd/system/caddy.service"
 
 # 颜色定义
 GREEN="\033[32m"
@@ -44,7 +47,7 @@ install_caddy() {
 
     # --- 关键改进点 ---
     # 不管 apt 有没有创建用户，我们都调用修复函数强制补齐用户和权限
-    fix_caddy_env 
+    fix_caddy_env || return 1
 
     echo -e "${GREEN}✨ Caddy 就绪：$(caddy version)${RESET}"
 }
@@ -53,25 +56,25 @@ install_caddy() {
 add_domain() {
     # --- 1. 输入校验 ---
     while true; do
-        read -rp "请输入你的域名（例如 www.123.com）: " DOMAIN
+        read -rp "请输入你的域名（例如 www.123.com）: " DOMAIN || return 0
         [[ -n "$DOMAIN" ]] && break
         echo "❌ 域名不能为空"
     done
 
     while true; do
-        read -rp "请输入反向代理端口（例如 8008）: " PORT
-        [[ "$PORT" =~ ^[0-9]+$ ]] && break
-        echo "❌ 端口必须是纯数字"
+        read -rp "请输入反向代理端口（例如 8008）: " PORT || return 0
+        valid_caddy_port "$PORT" && break
+        echo "❌ 端口必须是 1–65535 的整数"
     done
 
     while true; do
-        read -rp "请输入该网站的备注（必填，例如：网盘）: " COMMENT
+        read -rp "请输入该网站的备注（必填，例如：网盘）: " COMMENT || return 0
         [[ -n "$COMMENT" ]] && break
         echo "❌ 备注不能为空，良好的备注是后期维护的关键"
     done
 
     # --- 2. 查重逻辑（防止配置冲突） ---
-    if grep -q "$DOMAIN" "$CONFIG_FILE"; then
+    if grep -Fq -- "$DOMAIN" "$CONFIG_FILE"; then
         echo "⚠️  域名 $DOMAIN 已存在于 Caddyfile 中，请勿重复添加！"
         read -rp "按回车返回..." _
         return
@@ -80,7 +83,7 @@ add_domain() {
     # --- 3. 写入配置（带备注） ---
     # 格式：# [备注] 域名
     echo "📝 正在添加 $DOMAIN 的配置..."
-    cat <<EOF | sudo tee -a "$CONFIG_FILE" > /dev/null
+    append_caddy_config <<EOF || return 1
 
 # TAG: $COMMENT
 $DOMAIN {
@@ -91,9 +94,7 @@ $DOMAIN {
 }
 EOF
 
-    # 调用你定义的格式化与重启函数
-    format_and_reload
-    
+
     echo "✅ 域名 $DOMAIN 已成功添加！"
     sleep 2
 }
@@ -133,11 +134,10 @@ stop_caddy() {
 
 # 6. 添加 TLS Skip Verify 反向代理（已修正为多行格式）
 add_tls_skip_verify() {
-    read -p "请输入你的域名: " DOMAIN
-    read -p "请输入端口: " PORT
-    read -p "请输入该网站的备注（必填）: " COMMENT
+    read -rp "请输入你的域名: " DOMAIN && read -rp "请输入端口: " PORT && read -rp "请输入该网站的备注（必填）: " COMMENT || return 0
+    valid_caddy_port "$PORT" || { echo '端口无效。' >&2; return 1; }
     
-    cat <<EOF | sudo tee -a "$CONFIG_FILE" > /dev/null
+    append_caddy_config <<EOF || return 1
 
 # TAG: $COMMENT
 $DOMAIN {
@@ -150,42 +150,50 @@ $DOMAIN {
     }
 }
 EOF
-    format_and_reload
     echo "✅ TLS Skip Verify 配置已添加！"
     sleep 2
 }
 
 # 7. Mailcow 配置
 add_mailcow_config() {
-    read -p "请输入你的主域名: " DOMAIN
-    read -p "请输入反向代理端口: " PORT
-    read -p "请输入该网站的备注: " COMMENT
-    cat <<EOF | sudo tee -a "$CONFIG_FILE" > /dev/null
+    read -rp "请输入你的主域名: " DOMAIN && read -rp "请输入反向代理端口: " PORT && read -rp "请输入该网站的备注: " COMMENT || return 0
+    valid_caddy_port "$PORT" || { echo '端口无效。' >&2; return 1; }
+    append_caddy_config <<EOF || return 1
 
 # TAG: $COMMENT
 $DOMAIN, autodiscover.$DOMAIN, autoconfig.$DOMAIN {
     reverse_proxy 127.0.0.1:$PORT
 }
 EOF
-    format_and_reload
     echo "✅ Mailcow 配置已添加！"
     sleep 2
 }
 
 # 8. 删除指定域名配置 (样式完全按照您的要求)
-delete_config() {
+delete_config() (
     if [ ! -s "$CONFIG_FILE" ]; then echo "❌ 配置文件为空" ; return ; fi
 
     echo "=============================="
     echo "      🗑 删除配置管理"
     echo "=============================="
     
-    mapfile -t INDEX_LIST < <(awk '/^# TAG: / { tag = substr($0, 8); next } /^[^# \t].*{$/ { printf "[%s] %s\n", (tag==""?"无备注":tag), $1; tag="" }' "$CONFIG_FILE")
+    local tmp i start end label selected answer
+    local -a rows=()
+    tmp=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    cp -p -- "$CONFIG_FILE" "$tmp/original" || return 1
+    awk '
+        !start && /^# TAG: / {tag=substr($0,8); first=NR; next}
+        !start && /^[^#[:space:]{}].*[[:space:]]\{[[:space:]]*$/ {start=(first==NR-1?first:NR); name=$0; sub(/[[:space:]]*\{[[:space:]]*$/, "",name); if(start==NR)tag=""}
+        start && /^}[[:space:]]*$/ {printf "%d\t%d\t[%s] %s\n",start,NR,(tag==""?"无备注":tag),name; start=first=0; tag=""}
+    ' "$tmp/original" > "$tmp/list" || return 1
+    mapfile -t rows < "$tmp/list"
     
-    if [ ${#INDEX_LIST[@]} -eq 0 ]; then echo "⚠️ 未发现配置" ; return ; fi
+    if [ ${#rows[@]} -eq 0 ]; then echo "⚠️ 未发现配置" ; return ; fi
 
-    for i in "${!INDEX_LIST[@]}"; do
-        echo "$((i+1)). ${INDEX_LIST[$i]}"
+    for i in "${!rows[@]}"; do
+        IFS=$'\t' read -r start end label <<< "${rows[i]}"
+        printf '%s. %s\n' "$((i+1))" "$label"
     done
     echo "=============================="
     echo "详细信息"
@@ -193,59 +201,200 @@ delete_config() {
     list_config_internal
     echo "=============================="
 
-    read -p "请输入要删除的序号: " SELECTED
-    if [[ ! "$SELECTED" =~ ^[0-9]+$ ]] || [ "$SELECTED" -lt 1 ] || [ "$SELECTED" -gt "${#INDEX_LIST[@]}" ]; then
+    IFS= read -r -p "请输入要删除的序号: " selected || return 0
+    if [[ ! $selected =~ ^[1-9][0-9]{0,6}$ ]] || ((selected>${#rows[@]})); then
         echo "❌ 无效选择" ; return
     fi
 
-    TARGET_INFO="${INDEX_LIST[$((SELECTED-1))]}"
-    TARGET_DOMAIN=$(echo "$TARGET_INFO" | awk '{print $2}')
-    TARGET_TAG=$(echo "$TARGET_INFO" | cut -d']' -f1 | sed 's/\[//')
+    IFS=$'\t' read -r start end label <<< "${rows[selected-1]}"
+    IFS= read -r -p "确定要删除 $label 吗？(y/n): " answer && [[ $answer == y || $answer == Y ]] || return 0
+    awk -v a="$start" -v b="$end" 'NR<a || NR>b' "$tmp/original" > "$tmp/new" || return 1
+    apply_caddy_config "$tmp/new" "$tmp/original" || return 1
+    printf '已删除：%s\n' "$label"
+)
 
-    read -p "确定要删除 $TARGET_DOMAIN 吗？(y/n): " CONFIRM
-    if [[ "$CONFIRM" == "y" || "$CONFIRM" == "Y" ]]; then
-        sed -i "/# TAG: $TARGET_TAG/,/^}/d" "$CONFIG_FILE"
-        echo "🗑 已删除 $TARGET_DOMAIN 及其备注。"
-        format_and_reload
+caddy_archives() (
+    set -o pipefail
+    local dir file name stamp
+    local -A seen=()
+    shopt -s nullglob
+    for dir in "$@"; do
+        [[ -d $dir ]] || continue
+        for file in "$dir"/caddy-*.tar.gz; do
+            [[ -f $file && ! -L $file ]] || continue
+            name=${file##*/}
+            [[ $name =~ ^caddy-([0-9]{8}-[0-9]{6})\.tar\.gz$ ]] || continue
+            stamp=${BASH_REMATCH[1]}
+            file=$(realpath -e -- "$file") || exit 1
+            [[ ${seen[$file]+x} ]] && continue
+            seen[$file]=1
+            printf '%s\t%s\0' "$stamp" "$file"
+        done
+    done | LC_ALL=C sort -zr | cut -z -f2-
+)
+
+# Validate paths and file types before extraction. Never install a binary/unit from an archive.
+caddy_extract_backup() {
+    python3 - "$1" "$2" <<'PY'
+import pathlib, shutil, sys, tarfile
+archive, dest = sys.argv[1], pathlib.Path(sys.argv[2])
+with tarfile.open(archive, 'r:gz') as tf:
+    members = tf.getmembers()
+    seen = set()
+    for m in members:
+        name = m.name
+        if (any(x in ('', '.', '..') for x in name.split('/')) or name in seen
+            or not (m.isfile() or m.isdir())
+            or not (name in ('etc/caddy', 'var/lib/caddy', 'etc/systemd/system/caddy.service', 'usr/bin/caddy')
+                    or name.startswith(('etc/caddy/', 'var/lib/caddy/')))):
+            sys.exit('拒绝不安全或未知的 Caddy 备份条目。')
+        seen.add(name)
+    if not any(m.name == 'etc/caddy/Caddyfile' and m.isfile() for m in members):
+        sys.exit('备份缺少 Caddyfile。')
+    for m in members:
+        if m.name in ('etc/systemd/system/caddy.service', 'usr/bin/caddy'):
+            continue
+        target = dest / m.name
+        if m.isdir():
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tf.extractfile(m) as src, target.open('xb') as out:
+                shutil.copyfileobj(src, out)
+PY
+}
+
+backup_caddy() (
+    umask 077
+    local tmp out i active=0 restart_failed=0
+    local -a entries=(etc/caddy var/lib/caddy) archives=()
+    command -v python3 >/dev/null || { echo '备份需要 python3。' >&2; exit 1; }
+    [[ -f $CONFIG_FILE && -d /var/lib/caddy && ! -L $BACKUP_DIR ]] || { echo '缺少 Caddy 配置或数据目录，或备份目录为链接。' >&2; exit 1; }
+    mkdir -p -- "$BACKUP_DIR" || exit 1
+    tmp=$(mktemp -d "$BACKUP_DIR/.caddy-backup.XXXXXX") || exit 1
+    cleanup() {
+        local rc=$?
+        trap - EXIT
+        if ((active)); then systemctl start caddy || rc=1; fi
+        rm -rf -- "$tmp"
+        exit "$rc"
+    }
+    trap cleanup EXIT
+    trap 'exit 1' HUP INT TERM
+    if systemctl is-active --quiet caddy; then systemctl stop caddy || exit 1; active=1; fi
+    for i in etc/systemd/system/caddy.service usr/bin/caddy; do
+        if [[ -f /$i && ! -L /$i ]]; then entries+=("$i"); fi
+    done
+    tar -czf "$tmp/archive" -C / "${entries[@]}" && gzip -t "$tmp/archive" &&
+        mkdir "$tmp/check" && caddy_extract_backup "$tmp/archive" "$tmp/check" || exit 1
+    while :; do
+        local stamp
+        stamp=$(date +%Y%m%d-%H%M%S) || exit 1
+        out="$BACKUP_DIR/caddy-$stamp.tar.gz"
+        if ln -T -- "$tmp/archive" "$out"; then break; fi
+        [[ -e $out || -L $out ]] || exit 1
+        sleep 1
+    done
+    if ((active)); then
+        if systemctl start caddy && systemctl is-active --quiet caddy; then active=0
+        else restart_failed=1; printf '备份已验证并保留，但 Caddy 启动失败：%s\n' "$out" >&2; fi
     fi
-}
+    printf '备份完成：%s\n' "$out"
+    ((restart_failed == 0)) || exit 1
+    caddy_archives "$BACKUP_DIR" > "$tmp/list" || exit 1
+    mapfile -d '' -t archives < "$tmp/list"
+    for ((i=BACKUP_KEEP;i<${#archives[@]};i++)); do
+        [[ ! ${archives[i]} -ef $out ]] || { echo '新归档时间异常，未清理旧备份。' >&2; exit 1; }
+    done
+    for ((i=BACKUP_KEEP;i<${#archives[@]};i++)); do rm -- "${archives[i]}" || exit 1; done
+)
 
-# 11. 备份 Caddy
-backup_caddy() {
-    echo -e "${GREEN}▶️ 开始备份 Caddy...${RESET}"
-    mkdir -p "$BACKUP_DIR"
-    tar -czvf "$BACKUP_FILE" -C / etc/caddy var/lib/caddy etc/systemd/system/caddy.service usr/bin/caddy
-    echo -e "${GREEN}✅ 备份完成：$BACKUP_FILE${RESET}"
-}
+restore_caddy_smart() (
+    umask 077
+    local tmp n selected answer recovered cfg cs='' ds='' active=0 cm=0 dm=0 cn=0 dn=0 failed=0
+    local -a archives=()
+    command -v python3 >/dev/null || { echo '恢复需要 python3。' >&2; exit 1; }
+    tmp=$(mktemp -d) || exit 1
+    trap 'if [[ -n $cs && -e $cs/old || -n $ds && -e $ds/old ]]; then printf "保留恢复材料：%s %s\n" "$cs" "$ds" >&2; else rm -rf -- "$tmp"; [[ -z $cs ]] || rm -rf -- "$cs"; [[ -z $ds ]] || rm -rf -- "$ds"; fi' EXIT
+    caddy_archives "${RESTORE_DIRS[@]}" > "$tmp/list" || exit 1
+    mapfile -d '' -t archives < "$tmp/list"
+    ((${#archives[@]})) || { echo '未找到符合命名格式的 Caddy 备份。'; exit 0; }
+    echo '检测到以下备份文件：'
+    for n in "${!archives[@]}"; do printf '%s. %s\n' "$((n+1))" "${archives[n]}"; done
+    IFS= read -r -p '请选择要恢复的备份编号（回车恢复最新备份，0 取消）：' n || exit 0
+    n=${n:-1}; [[ $n != 0 ]] || exit 0
+    [[ $n =~ ^[1-9][0-9]{0,6}$ ]] && ((n<=${#archives[@]})) || { echo '备份编号无效。' >&2; exit 1; }
+    selected=${archives[n-1]}
+    mkdir "$tmp/extract" && gzip -t "$selected" && caddy_extract_backup "$selected" "$tmp/extract" || exit 1
+    printf '备份：%s\n恢复目标：%s 和 /var/lib/caddy（保留同名现有站点和证书）。\n' "$selected" "$CONFIG_FILE"
+    IFS= read -r -p '请输入 yes 确认恢复：' answer && [[ $answer == yes ]] || { echo '已取消恢复。'; exit 0; }
+    recovered="$tmp/extract/etc/caddy/Caddyfile"
+    if [[ -f $CONFIG_FILE ]]; then
+        cp -- "$CONFIG_FILE" "$tmp/merged" || exit 1
+        awk '
+            function addresses(line, remember,    a,n,i,k,conflict) {
+                sub(/[[:space:]]*\{[[:space:]]*$/, "",line)
+                n=split(tolower(line),a,/[[:space:],]+/)
+                for(i=1;i<=n;i++) {
+                    k=a[i]; if(k=="") continue
+                    if(k ~ /^https:\/\//) sub(/^https:\/\//,"",k)
+                    if(k !~ /^http:\/\//) sub(/:443$/,"",k)
+                    if(remember) existing[k]=1
+                    else if(k in existing) conflict=1
+                }
+                return conflict
+            }
+            FILENAME==ARGV[1] {if (/^[^#[:space:]{}].*[[:space:]]\{[[:space:]]*$/) addresses($0,1); next}
+            /^# TAG: / && !inside {tag=$0; next}
+            /^[^#[:space:]{}].*[[:space:]]\{[[:space:]]*$/ && !inside {
+                inside=1; emit=!addresses($0,0)
+                if(emit) {addresses($0,1); print ""; if(tag!="") print tag}
+                else print "保留现有站点，跳过地址重叠的备份块：" $0 > "/dev/stderr"
+                tag=""
+            }
+            inside && emit {print}
+            inside && /^}[[:space:]]*$/ {inside=0; emit=0}
+        ' "$CONFIG_FILE" "$recovered" >> "$tmp/merged" || exit 1
+    else
+        cp -- "$recovered" "$tmp/merged" || exit 1
+    fi
+    cfg=$(dirname "$CONFIG_FILE")
+    for n in "$cfg" "$CADDY_STATE_DIR"; do [[ ! -L $n && ( ! -e $n || -d $n ) ]] || exit 1; done
+    [[ ! -L $CONFIG_FILE ]] || exit 1
+    cs=$(mktemp -d -- "$(dirname "$cfg")/.caddy-restore.XXXXXX") || exit 1
+    ds=$(mktemp -d -- "$(dirname "$CADDY_STATE_DIR")/.caddy-restore.XXXXXX") || exit 1
+    if [[ -d $cfg ]]; then cp -a -- "$cfg" "$cs/new"; else mkdir "$cs/new"; fi || exit 1
+    cp -an -- "$tmp/extract/etc/caddy/." "$cs/new/" || exit 1
+    cp -- "$tmp/merged" "$cs/new/${CONFIG_FILE##*/}" || exit 1
+    if command -v caddy >/dev/null; then
+        caddy validate --config "$cs/new/${CONFIG_FILE##*/}" --adapter caddyfile || { echo '候选配置无效，未停止服务。' >&2; exit 1; }
+    fi
+    systemctl is-active --quiet caddy && active=1
+    if ((active)); then systemctl stop caddy || exit 1; fi
+    stage_restore() {
+        if [[ -d $CADDY_STATE_DIR ]]; then cp -a -- "$CADDY_STATE_DIR" "$ds/new"; else mkdir "$ds/new"; fi || return 1
+        if [[ -d $tmp/extract/var/lib/caddy ]]; then cp -an -- "$tmp/extract/var/lib/caddy/." "$ds/new/" || return 1; fi
 
-# 12. 恢复 Caddy (确保备注 Comment 也能恢复)
-restore_caddy_smart() {
-    if [ ! -f "$BACKUP_FILE" ]; then echo "❌ 无备份文件" ; return ; fi
-    TMP_DIR=$(mktemp -d)
-    tar -xzf "$BACKUP_FILE" -C "$TMP_DIR"
-    RECOVER_CADDYFILE=$(find "$TMP_DIR" -name "Caddyfile" -type f | head -n 1)
-    
-    if [ -n "$RECOVER_CADDYFILE" ]; then
-        BACKUP_DOMAINS=$(grep '{' "$RECOVER_CADDYFILE" | grep -v '^[[:space:]]' | grep -v '^#' | sed 's/{//g')
-        while read -r DOMAIN_LINE; do
-            FIRST_DOMAIN=$(echo "$DOMAIN_LINE" | awk '{print $1}' | sed 's/,//g')
-            [ -z "$FIRST_DOMAIN" ] && continue
-            if ! grep -q "$FIRST_DOMAIN" "$CONFIG_FILE"; then
-                # 回复时间
-                # echo -e "\n# --- 恢复自备份 $(date +%F) ---" >> "$CONFIG_FILE"
-                # 关键修复：恢复时同时抓取上一行的 # TAG: 备注
-                awk -v domain="$FIRST_DOMAIN" '/^# TAG: / { tag=$0 } $0 ~ domain && $0 ~ "{" { if(tag!="") print tag; found=1 } found { print $0 } found && /^}/ { exit }' "$RECOVER_CADDYFILE" >> "$CONFIG_FILE"
-            fi
-        done <<< "$BACKUP_DOMAINS"
-fi
-    cp -an "$TMP_DIR/var/lib/caddy/." "/var/lib/caddy/" 2>/dev/null
-    
-    # 修改这里：从单纯的 chown 改为调用全能修复函数
-    fix_caddy_env
-    
-    format_and_reload
-    rm -rf "$TMP_DIR"
-}
+        if [[ -d $cfg ]]; then mv -T -- "$cfg" "$cs/old" || return 1; cm=1; fi
+        mv -T -- "$cs/new" "$cfg" || return 1; cn=1
+        if [[ -d $CADDY_STATE_DIR ]]; then mv -T -- "$CADDY_STATE_DIR" "$ds/old" || return 1; dm=1; fi
+        mv -T -- "$ds/new" "$CADDY_STATE_DIR" || return 1; dn=1
+        fix_caddy_env && systemctl is-active --quiet caddy
+    }
+    if stage_restore; then
+        rm -rf -- "$cs/old" "$ds/old" || { echo 'Caddy 已启动，但旧数据暂存目录清理失败。' >&2; exit 1; }
+        echo '恢复完成，Caddy 正在运行。'; exit 0
+    fi
+    if ((cn || dn)) && systemctl is-active --quiet caddy; then systemctl stop caddy || failed=1; fi
+    if ((cn)); then mv -T -- "$cfg" "$cs/failed" || failed=1; fi
+    if ((dn)); then mv -T -- "$CADDY_STATE_DIR" "$ds/failed" || failed=1; fi
+    if ((cm)); then mv -T -- "$cs/old" "$cfg" || failed=1; fi
+    if ((dm)); then mv -T -- "$ds/old" "$CADDY_STATE_DIR" || failed=1; fi
+    if ((active && !failed)); then systemctl start caddy && systemctl is-active --quiet caddy || failed=1; fi
+    if ((failed)); then trap - EXIT; printf '恢复失败且回滚未完成，保留材料：%s %s %s\n' "$cs" "$ds" "$tmp" >&2
+    else echo '恢复失败，已还原恢复前的配置和数据。' >&2; fi
+    exit 1
+)
 
 # 内部详细列表格式化输出
 list_config_internal() {
@@ -276,19 +425,34 @@ list_config() {
 show_version() { caddy version ; }
 view_logs() { journalctl -u caddy -f ; }
 status_caddy() { systemctl status caddy ; }
-uninstall_caddy() { 
-    read -p "确定卸载？(y/n): " c
-    [[ "$c" == "y" ]] && apt remove --purge -y caddy && rm -rf /etc/caddy /var/lib/caddy
+uninstall_caddy() {
+    local answer state package cfg
+    cfg=$(dirname "$CONFIG_FILE")
+    printf '将卸载普通版 Caddy，删除程序、服务及其覆盖配置、站点和证书。保留备份及 CaddyDNS。\n'
+    IFS= read -r -p '请输入 yes 确认卸载：' answer && [[ $answer == yes ]] || { echo '已取消卸载。'; return 0; }
+    state=$(systemctl show caddy.service -p LoadState --value) || return 1
+    if [[ $state != not-found ]]; then
+        systemctl stop caddy.service && systemctl disable caddy.service || return 1
+    fi
+    package=$(dpkg-query -W -f='${db:Status-Status}' caddy 2>/dev/null) || package=not-installed
+    if [[ $package != not-installed ]]; then apt-get purge -y caddy || return 1; fi
+    rm -f -- "$CADDY_BIN" "$CADDY_UNIT_FILE" || return 1
+    rm -rf -- "${CADDY_UNIT_FILE}.d" "$cfg" "$CADDY_STATE_DIR" || return 1
+    systemctl daemon-reload || return 1
+    [[ ! -e $CADDY_BIN && ! -e $CADDY_UNIT_FILE && ! -e ${CADDY_UNIT_FILE}.d && ! -e $cfg && ! -e $CADDY_STATE_DIR ]] || return 1
+    echo '普通版 Caddy 已卸载，备份及 CaddyDNS 保留。'
 }
 
 
 
 # 00. 更新 Caddy
-update_caddy() {
+update_caddy() (
+    local OLD_VERSION NEW_VERSION ARCH TMP_FILE tmp active=0 rollback_failed=0
     echo -e "${YELLOW}🚀 正在检查 Caddy 更新...${RESET}"
 
     # 当前版本
-    OLD_VERSION=$(caddy version 2>/dev/null || echo "none")
+    [[ -x $CADDY_BIN && ! -L $CADDY_BIN && -f $CONFIG_FILE ]] || { echo '未找到现有程序或配置，请先安装或修复。' >&2; return 1; }
+    OLD_VERSION=$("$CADDY_BIN" version) || return 1
 
     # 检测架构
     ARCH=$(uname -m)
@@ -296,37 +460,44 @@ update_caddy() {
     [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]] && ARCH="arm64"
 
     # 下载官方最新 Caddy
-    TMP_FILE="/tmp/caddy_new"
+    tmp=$(mktemp -d -- "$(dirname "$CADDY_BIN")/.caddy-update.XXXXXX") || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    TMP_FILE="$tmp/candidate"
     echo "⏳ 下载官方最新 Caddy..."
-    curl -fsSL "https://caddyserver.com/api/download?os=linux&arch=$ARCH" -o "$TMP_FILE"
-
-    if [[ ! -s "$TMP_FILE" ]]; then
+    if ! curl -fsSL --max-time 120 "https://caddyserver.com/api/download?os=linux&arch=$ARCH" -o "$TMP_FILE" || [[ ! -s $TMP_FILE ]]; then
         echo -e "${RED}❌ 下载失败，可能网络或文件问题${RESET}"
-        rm -f "$TMP_FILE"
-        return
+        return 1
     fi
 
-    chmod +x "$TMP_FILE"
+    chmod 755 "$TMP_FILE" || return 1
 
     # 检查版本
-    NEW_VERSION=$("$TMP_FILE" version 2>/dev/null)
-    if [[ "$OLD_VERSION" == "$NEW_VERSION" ]]; then
+    NEW_VERSION=$("$TMP_FILE" version 2>/dev/null) && [[ $NEW_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+([[:space:]]|$) ]] || { echo '候选程序版本校验失败。' >&2; return 1; }
+    if [[ ${OLD_VERSION%% *} == "${NEW_VERSION%% *}" ]]; then
         echo -e "${GREEN}✅ 已是最新版本 ($NEW_VERSION)${RESET}"
         rm -f "$TMP_FILE"
         return
     fi
 
-    # 替换为新版本
-    mv "$TMP_FILE" /usr/bin/caddy
-    chmod +x /usr/bin/caddy
-
-    # 修复权限和环境
-    fix_caddy_env
-
-    # 重启服务
-    systemctl restart caddy
-    echo -e "${GREEN}✅ 更新成功，新版本: $NEW_VERSION${RESET}"
-}
+    local latest
+    latest=$(printf '%s\n' "${OLD_VERSION%% *}" "${NEW_VERSION%% *}" | LC_ALL=C sort -V | tail -n 1) || return 1
+    [[ $latest == "${NEW_VERSION%% *}" ]] || { echo '候选版本低于现有版本，未降级。'; return 0; }
+    "$TMP_FILE" validate --config "$CONFIG_FILE" --adapter caddyfile || return 1
+    cp -p -- "$CADDY_BIN" "$tmp/old" || return 1
+    systemctl is-active --quiet caddy && active=1
+    mv -T -- "$TMP_FILE" "$CADDY_BIN" || return 1
+    if systemctl restart caddy && systemctl is-active --quiet caddy; then
+        printf '更新成功：%s → %s\n' "${OLD_VERSION%% *}" "${NEW_VERSION%% *}"; return 0
+    fi
+    mv -T -- "$tmp/old" "$CADDY_BIN" || rollback_failed=1
+    if ((!rollback_failed)); then
+        if ((active)); then systemctl restart caddy && systemctl is-active --quiet caddy || rollback_failed=1
+        else systemctl stop caddy || rollback_failed=1; fi
+    fi
+    if ((rollback_failed)); then trap - EXIT; printf '更新失败且回滚未完成，保留材料：%s\n' "$tmp" >&2
+    else echo '更新失败，已恢复原程序和服务状态。' >&2; fi
+    return 1
+)
 
 
 
@@ -411,6 +582,7 @@ EOF
     else
         echo -e "${RED}❌ 启动失败，最近日志如下：${RESET}"
         journalctl -u caddy -n 40 --no-pager
+        return 1
     fi
     sleep 2
 }
@@ -422,16 +594,37 @@ EOF
 
 
 
-# 核心格式化与校验函数
-format_and_reload() {
-    caddy fmt --overwrite "$CONFIG_FILE" 2>/dev/null
-    if caddy validate --config "$CONFIG_FILE" --adapter caddyfile >/dev/null 2>&1; then
-        systemctl restart caddy
-        echo "✅ 配置已生效"
-    else
-        echo "❌ 配置有误，请手动检查 Caddyfile"
+valid_caddy_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1>=1 && 10#$1<=65535)); }
+
+append_caddy_config() (
+    local tmp
+    tmp=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    [[ -f $CONFIG_FILE && ! -L $CONFIG_FILE ]] && cp -p -- "$CONFIG_FILE" "$tmp/original" || return 1
+    { command cat -- "$tmp/original"; printf '\n'; command cat; } > "$tmp/new" || return 1
+    apply_caddy_config "$tmp/new" "$tmp/original"
+)
+
+apply_caddy_config() (
+    local new=$1 original=$2 candidate active=0
+    [[ -f $CONFIG_FILE && ! -L $CONFIG_FILE ]] && cmp -s -- "$original" "$CONFIG_FILE" || { echo 'Caddyfile 已变化，未应用。' >&2; return 1; }
+    candidate=$(mktemp -- "$(dirname "$CONFIG_FILE")/.Caddyfile.XXXXXX") || return 1
+    trap 'rm -f -- "$candidate"' EXIT
+    command cat -- "$new" > "$candidate" && caddy fmt --overwrite "$candidate" && caddy validate --config "$candidate" --adapter caddyfile || return 1
+    chmod --reference="$CONFIG_FILE" "$candidate" && chown --reference="$CONFIG_FILE" "$candidate" || return 1
+    systemctl is-active --quiet caddy && active=1
+    cmp -s -- "$original" "$CONFIG_FILE" && mv -T -- "$candidate" "$CONFIG_FILE" || return 1
+    if systemctl restart caddy && systemctl is-active --quiet caddy; then return 0; fi
+    if ! cp -p -- "$original" "$candidate" || ! mv -T -- "$candidate" "$CONFIG_FILE"; then
+        local recovery
+        recovery=$(mktemp "$(dirname "$CONFIG_FILE")/.Caddyfile.recovery.XXXXXX") && command cat -- "$original" > "$recovery" && printf '回滚失败，原配置保留在：%s\n' "$recovery" >&2
+        return 1
     fi
-}
+    if ((active)); then systemctl restart caddy && systemctl is-active --quiet caddy || echo '原配置已恢复，但服务未恢复。' >&2
+    else systemctl stop caddy || echo '原配置已恢复，但服务未能停止。' >&2; fi
+    echo '应用失败，已恢复原配置。' >&2
+    return 1
+)
 
 # ======================================================
 # 主菜单
@@ -451,7 +644,11 @@ menu() {
     echo "9. 实时日志"
     echo "10. 查看状态"
     echo "=============================="
-    echo "11. 备份 Caddy"
+    if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
+        printf '11. 备份 Caddy%b（备份到%s目录）%b\n' "$GREEN" "$BACKUP_DIR" "$RESET"
+    else
+        printf '11. 备份 Caddy（备份到%s目录）\n' "$BACKUP_DIR"
+    fi
     echo "12. 恢复 Caddy（保留本地配置与证书）"
     echo "=============================="
     echo "88. 查看当前版本"
