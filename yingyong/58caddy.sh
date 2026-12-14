@@ -47,7 +47,7 @@ install_caddy() {
 
     # --- 关键改进点 ---
     # 不管 apt 有没有创建用户，我们都调用修复函数强制补齐用户和权限
-    fix_caddy_env || return 1
+    fix_caddy_env cloudflare || return 1
 
     echo -e "${GREEN}✨ Caddy 就绪：$(caddy version)${RESET}"
 }
@@ -88,8 +88,8 @@ add_domain() {
 # TAG: $COMMENT
 $DOMAIN {
     reverse_proxy 127.0.0.1:$PORT {
-        header_up X-Real-IP {http.request.header.CF-Connecting-IP}
-        header_up X-Forwarded-For {http.request.header.CF-Connecting-IP}
+        header_up X-Real-IP {client_ip}
+        header_up -CF-Connecting-IP
     }
 }
 EOF
@@ -145,8 +145,8 @@ $DOMAIN {
         transport http {
             tls_insecure_skip_verify
         }
-        header_up X-Real-IP {http.request.header.CF-Connecting-IP}
-        header_up X-Forwarded-For {http.request.header.CF-Connecting-IP}
+        header_up X-Real-IP {client_ip}
+        header_up -CF-Connecting-IP
     }
 }
 EOF
@@ -162,7 +162,10 @@ add_mailcow_config() {
 
 # TAG: $COMMENT
 $DOMAIN, autodiscover.$DOMAIN, autoconfig.$DOMAIN {
-    reverse_proxy 127.0.0.1:$PORT
+    reverse_proxy 127.0.0.1:$PORT {
+        header_up X-Real-IP {client_ip}
+        header_up -CF-Connecting-IP
+    }
 }
 EOF
     echo "✅ Mailcow 配置已添加！"
@@ -366,6 +369,8 @@ restore_caddy_smart() (
     if [[ -d $cfg ]]; then cp -a -- "$cfg" "$cs/new"; else mkdir "$cs/new"; fi || exit 1
     cp -an -- "$tmp/extract/etc/caddy/." "$cs/new/" || exit 1
     cp -- "$tmp/merged" "$cs/new/${CONFIG_FILE##*/}" || exit 1
+    prepare_cf_trust "$cs/new/${CONFIG_FILE##*/}" "$tmp/cf-candidate" "$recovered" &&
+        cp -- "$tmp/cf-candidate" "$cs/new/${CONFIG_FILE##*/}" || exit 1
     if command -v caddy >/dev/null; then
         caddy validate --config "$cs/new/${CONFIG_FILE##*/}" --adapter caddyfile || { echo '候选配置无效，未停止服务。' >&2; exit 1; }
     fi
@@ -447,7 +452,7 @@ uninstall_caddy() {
 
 # 00. 更新 Caddy
 update_caddy() (
-    local OLD_VERSION NEW_VERSION ARCH TMP_FILE tmp active=0 rollback_failed=0
+    local OLD_VERSION NEW_VERSION ARCH TMP_FILE tmp config_candidate='' active=0 rollback_failed=0
     echo -e "${YELLOW}🚀 正在检查 Caddy 更新...${RESET}"
 
     # 当前版本
@@ -461,7 +466,7 @@ update_caddy() (
 
     # 下载官方最新 Caddy
     tmp=$(mktemp -d -- "$(dirname "$CADDY_BIN")/.caddy-update.XXXXXX") || return 1
-    trap 'rm -rf -- "$tmp"' EXIT
+    trap '[[ -z $config_candidate ]] || rm -f -- "$config_candidate"; rm -rf -- "$tmp"' EXIT
     TMP_FILE="$tmp/candidate"
     echo "⏳ 下载官方最新 Caddy..."
     if ! curl -fsSL --max-time 120 "https://caddyserver.com/api/download?os=linux&arch=$ARCH" -o "$TMP_FILE" || [[ ! -s $TMP_FILE ]]; then
@@ -475,21 +480,25 @@ update_caddy() (
     NEW_VERSION=$("$TMP_FILE" version 2>/dev/null) && [[ $NEW_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+([[:space:]]|$) ]] || { echo '候选程序版本校验失败。' >&2; return 1; }
     if [[ ${OLD_VERSION%% *} == "${NEW_VERSION%% *}" ]]; then
         echo -e "${GREEN}✅ 已是最新版本 ($NEW_VERSION)${RESET}"
-        rm -f "$TMP_FILE"
-        return
+        refresh_caddy_cf_trust
+        return $?
     fi
 
     local latest
     latest=$(printf '%s\n' "${OLD_VERSION%% *}" "${NEW_VERSION%% *}" | LC_ALL=C sort -V | tail -n 1) || return 1
     [[ $latest == "${NEW_VERSION%% *}" ]] || { echo '候选版本低于现有版本，未降级。'; return 0; }
-    "$TMP_FILE" validate --config "$CONFIG_FILE" --adapter caddyfile || return 1
-    cp -p -- "$CADDY_BIN" "$tmp/old" || return 1
+    config_candidate=$(mktemp -- "$(dirname "$CONFIG_FILE")/.Caddyfile.cf.XXXXXX") || return 1
+    prepare_cf_trust "$CONFIG_FILE" "$config_candidate" || return 1
+    "$TMP_FILE" validate --config "$config_candidate" --adapter caddyfile || return 1
+    cp -p -- "$CADDY_BIN" "$tmp/old" && cp -p -- "$CONFIG_FILE" "$tmp/old-config" || return 1
+    chmod --reference="$CONFIG_FILE" "$config_candidate" && chown --reference="$CONFIG_FILE" "$config_candidate" || return 1
     systemctl is-active --quiet caddy && active=1
     mv -T -- "$TMP_FILE" "$CADDY_BIN" || return 1
-    if systemctl restart caddy && systemctl is-active --quiet caddy; then
+    if mv -T -- "$config_candidate" "$CONFIG_FILE" && systemctl restart caddy && systemctl is-active --quiet caddy; then
         printf '更新成功：%s → %s\n' "${OLD_VERSION%% *}" "${NEW_VERSION%% *}"; return 0
     fi
     mv -T -- "$tmp/old" "$CADDY_BIN" || rollback_failed=1
+    cp -p -- "$tmp/old-config" "$CONFIG_FILE" || rollback_failed=1
     if ((!rollback_failed)); then
         if ((active)); then systemctl restart caddy && systemctl is-active --quiet caddy || rollback_failed=1
         else systemctl stop caddy || rollback_failed=1; fi
@@ -569,6 +578,9 @@ EOF
     fi
 
     # 6. 校验配置并启动
+    if [[ ${1:-} == cloudflare ]]; then
+        refresh_caddy_cf_trust prepare || return 1
+    fi
     systemctl daemon-reload
     systemctl enable caddy >/dev/null 2>&1 || true
     if ! caddy validate --config "$CONFIG_FILE" --adapter caddyfile >/dev/null 2>&1; then
@@ -593,6 +605,93 @@ EOF
 
 
 
+
+prepare_cf_trust() (
+    local input=$1 output=$2 fallback=${3:-} tmp family online=1
+    umask 077
+    tmp=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    for family in 4 6; do
+        if ! curl --proto '=https' -fsS --max-time 15 "https://www.cloudflare.com/ips-v$family" -o "$tmp/ips$family"; then online=0; break; fi
+    done
+    python3 - "$input" "$output" "$fallback" "$tmp" "$online" <<'PY'
+import ipaddress, pathlib, re, sys
+src, dst, fallback, tmp, online = sys.argv[1:]
+start = '# BEGIN CADDY CLOUDFLARE TRUST'
+end = '# END CADDY CLOUDFLARE TRUST'
+block = re.compile(r'(?ms)^[ \t]*' + re.escape(start) + r'[ \t]*\n(.*?)^[ \t]*' + re.escape(end) + r'[ \t]*(?:\n|$)')
+def split(text):
+    matches = list(block.finditer(text))
+    if text.count(start) != len(matches) or text.count(end) != len(matches) or len(matches) > 1:
+        sys.exit('Cloudflare 托管标记异常，未修改配置。')
+    return block.sub('', text), matches[0][1] if matches else ''
+def networks(rows):
+    nets = [ipaddress.ip_network(x) for x in rows]
+    if not 0 < len(nets) <= 256 or {n.version for n in nets} != {4, 6} or any(
+        not n.is_global or n.prefixlen < (8 if n.version == 4 else 16) for n in nets
+    ): raise ValueError('清单无效')
+    return ' '.join(dict.fromkeys(map(str, nets)))
+text, current = split(pathlib.Path(src).read_text())
+if re.search(r'(?m)^[ \t]*(?:servers|trusted_proxies|client_ip_headers)(?=\s|$)', text):
+    sys.exit('已有自定义 servers 或代理信任配置，未覆盖；请手动合并。')
+ranges = ''
+if online == '1':
+    try:
+        rows = []
+        for family in (4, 6):
+            lines = (pathlib.Path(tmp) / f'ips{family}').read_text().splitlines()
+            if not lines or any(ipaddress.ip_network(x).version != family for x in lines): raise ValueError()
+            rows += lines
+        ranges = networks(rows)
+    except (OSError, ValueError):
+        pass
+if not ranges:
+    if not fallback: sys.exit('无法获取有效的 Cloudflare 官方网段，未修改配置。')
+    _, saved = split(pathlib.Path(fallback).read_text())
+    for label, old in [('备份', saved), ('本机', current)]:
+        if not old: continue
+        saved_match = re.fullmatch(r'\s*servers\s*\{\s*trusted_proxies static ([0-9a-fA-F:/\. ]+)\s*client_ip_headers CF-Connecting-IP\s*\}\s*', old)
+        if not saved_match: sys.exit('保存的 Cloudflare 网段配置格式异常。')
+        try: ranges = networks(saved_match[1].split())
+        except ValueError: sys.exit('保存的 Cloudflare 网段无效。')
+        print(f'无法获取有效的最新网段，沿用{label}保存的清单。')
+        break
+    else: print('无法获取最新网段，备份和本机均无托管清单；不新增信任。')
+else: print('使用最新 Cloudflare 官方 IPv4/IPv6 网段。')
+# Rewrite only the two legacy rules generated by this manager in the main file.
+text = re.sub(r'(?m)^([ \t]*)header_up[ \t]+X-Real-IP[ \t]+\{http.request.header.CF-Connecting-IP\}[ \t]*$',
+              r'\1header_up X-Real-IP {client_ip}', text)
+text = re.sub(r'(?m)^([ \t]*)header_up[ \t]+X-Forwarded-For[ \t]+\{http.request.header.CF-Connecting-IP\}[ \t]*$',
+              r'\1header_up -CF-Connecting-IP', text)
+if ranges:
+    managed = (f'    {start}\n    servers {{\n        trusted_proxies static {ranges}\n'
+               f'        client_ip_headers CF-Connecting-IP\n    }}\n    {end}\n')
+    glob = re.match(r'\A(?:[ \t]*(?:#[^\n]*)?\n)*[ \t]*\{[ \t]*(?:#[^\n]*)?\n', text)
+    text = text[:glob.end()] + managed + text[glob.end():] if glob else '{\n' + managed + '}\n\n' + text
+pathlib.Path(dst).write_text(text)
+PY
+)
+
+refresh_caddy_cf_trust() (
+    local tmp
+    [[ -f $CONFIG_FILE && ! -L $CONFIG_FILE ]] || { echo '未找到普通版 Caddyfile。' >&2; return 1; }
+    tmp=$(mktemp -d -- "$(dirname "$CONFIG_FILE")/.caddy-cf.XXXXXX") || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    cp -p -- "$CONFIG_FILE" "$tmp/original" || return 1
+    prepare_cf_trust "$tmp/original" "$tmp/new" || return 1
+    if cmp -s -- "$tmp/original" "$tmp/new"; then echo 'Cloudflare 信任配置无需变更。'; return 0; fi
+    if [[ ${1:-} == prepare ]]; then
+        local candidate
+        candidate=$(mktemp -- "$(dirname "$CONFIG_FILE")/.Caddyfile.cf.XXXXXX") || return 1
+        trap 'rm -f -- "$candidate"; rm -rf -- "$tmp"' EXIT
+        command cat -- "$tmp/new" > "$candidate" && caddy validate --config "$candidate" --adapter caddyfile &&
+            chmod --reference="$CONFIG_FILE" "$candidate" && chown --reference="$CONFIG_FILE" "$candidate" &&
+            cmp -s -- "$tmp/original" "$CONFIG_FILE" && mv -T -- "$candidate" "$CONFIG_FILE" || return 1
+    else
+        apply_caddy_config "$tmp/new" "$tmp/original" || return 1
+    fi
+    echo '已启用 Cloudflare 真实 IP 信任；不限制直连。'
+)
 
 valid_caddy_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1>=1 && 10#$1<=65535)); }
 
@@ -645,11 +744,13 @@ menu() {
     echo "10. 查看状态"
     echo "=============================="
     if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
-        printf '11. 备份 Caddy%b（备份到%s目录）%b\n' "$GREEN" "$BACKUP_DIR" "$RESET"
+        printf '11. %b默认启用%b/更新 Cloudflare 真实 IP 信任\n' "$GREEN" "$RESET"
+        printf '12. 备份 Caddy%b（备份到%s目录）%b\n' "$GREEN" "$BACKUP_DIR" "$RESET"
     else
-        printf '11. 备份 Caddy（备份到%s目录）\n' "$BACKUP_DIR"
+        echo '11. 默认启用/更新 Cloudflare 真实 IP 信任'
+        printf '12. 备份 Caddy（备份到%s目录）\n' "$BACKUP_DIR"
     fi
-    echo "12. 恢复 Caddy（保留本地配置与证书）"
+    echo "13. 恢复 Caddy（保留本地配置与证书）"
     echo "=============================="
     echo "88. 查看当前版本"
     echo "99. 卸载 Caddy"
@@ -670,7 +771,7 @@ menu() {
         1) install_caddy ;; 2) add_domain ;; 3) reload_caddy ;;
         4) restart_caddy ;; 5) stop_caddy ;; 6) add_tls_skip_verify ;;
         7) add_mailcow_config ;; 8) delete_config ;; 9) view_logs ;;
-        10) status_caddy ;; 11) backup_caddy ;; 12) restore_caddy_smart ;;
+        10) status_caddy ;; 11) refresh_caddy_cf_trust ;; 12) backup_caddy ;; 13) restore_caddy_smart ;;
         88) show_version ;; 99) uninstall_caddy ;; 00) update_caddy ;;
         000) fix_caddy_env ;;
         0) exit 0 ;; *) echo "❌ 无效选项" ; sleep 1 ;;
