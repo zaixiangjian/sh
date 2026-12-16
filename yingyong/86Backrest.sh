@@ -436,14 +436,18 @@ br_restore() (
 br_uninstall() {
     local confirm image
     echo "将删除容器 $docker_name 和 $app_base_dir 全部数据；保留备份目录 $BACKUP_DIR、/home 历史备份、源码构建目录、Docker/共享依赖及镜像。"
+    echo "同时移除本机定时备份设置；保留已生成的归档和远程任务。"
     IFS= read -r -p "输入小写 yes 确认卸载: " confirm || return 1
     [ "$confirm" = yes ] || { echo "已取消卸载。"; return 1; }
+    [ "$app_base_dir" = /home/docker/backrest ] || { echo "❌ 目录不在卸载范围。"; return 1; }
     if br_exists; then
         image=$(sudo docker inspect -f '{{.Config.Image}}' "$docker_name") || return 1
         case "$image" in "$my_docker_img"|"$official_docker_img") ;; *) echo "❌ 未知镜像，拒绝删除。"; return 1;; esac
+    fi
+    br_local_schedule remove || return 1
+    if [[ -n ${image:-} ]]; then
         sudo docker rm -f "$docker_name" >/dev/null || return 1
     fi
-    [ "$app_base_dir" = /home/docker/backrest ] || { echo "❌ 目录不在卸载范围。"; return 1; }
     sudo rm -rf -- "$app_base_dir" || return 1
     echo "✅ 已卸载（镜像和备份保留）。"
 }
@@ -898,6 +902,8 @@ show_menu() {
     echo "网盘配置 rclone:gdrive:全部备份（这里的 gdrive 对应的是唯一名称）"
     br_cloud_list
     echo "=================================="
+    br_local_schedule summary
+    echo "=================================="
     echo "远程归档任务（与网页 Restic 仓库独立）"
     air_named_summary all
     echo "1. 安装 Backrest (使用zaixiangjian/backrest:latest)"
@@ -917,6 +923,11 @@ show_menu() {
     echo "12. 官方更新"
     echo "13. 备份（自制/官方通用）"
     echo "14. 恢复备份（保留当前镜像来源）"
+    if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
+        echo $'\033[33m15. 定时本机备份\033[0m'
+    else
+        echo "15. 定时本机备份"
+    fi
     echo "------------------------------------------------"
     echo "0) 返回上一级"
     echo "------------------------------------------------"
@@ -926,7 +937,7 @@ main() {
     local br_choice
     air_manager_init || return 1
     # 仅修复已有完整任务的调度，不自动创建任务或立即执行备份。
-    air_repair_remote_schedules || echo "❌ 部分远程任务调度修复失败。"
+    br_repair_schedules || echo "❌ 部分备份任务调度修复失败。"
     while true; do
         show_menu
         IFS= read -r -p "请输入操作编号: " br_choice || { echo "已退出"; break; }
@@ -943,6 +954,7 @@ main() {
             12) br_operate br_update "$official_docker_img" ;;
             13) br_operate br_backup ;;
             14) br_restore_entry ;;
+            15) br_local_configure ;;
             0) echo "已退出"; break ;;
             *) echo "无效选择" ;;
         esac
@@ -1609,6 +1621,209 @@ ai_local_backup() {
     [ "$rc" -eq 0 ] && [ -n "$AI_NEW_ARCHIVE" ] && [ -f "$AI_NEW_ARCHIVE" ]
 }
 
+br_repair_schedules() {
+    local failed=0
+    br_local_schedule repair || failed=1
+    air_repair_remote_schedules || failed=1
+    return "$failed"
+}
+
+br_local_configure() {
+    if (( EUID != 0 )); then echo '请以 root 管理本机定时备份。'; return 1; fi
+    br_current_image >/dev/null || return 1
+    br_local_schedule configure 3<&0
+}
+
+br_local_produce() {
+    local AIR_EXACT_RESULT_FILE=/dev/null
+    air_remote_backup_app >/dev/null && air_prune_local_backups "$1"
+}
+
+br_local_schedule() {
+    python3 - "$BACKUP_DIR" "$AI_MANAGER_SCRIPT" "$app_base_dir" "$1" <<'PY_LOCAL_SCHEDULE'
+import datetime as dt, fcntl, json, os, pathlib, re, stat, subprocess, sys, tempfile
+from zoneinfo import ZoneInfo
+
+backup, script, app, action = sys.argv[1:]
+base = pathlib.Path(backup) / 'config' / 'local-tasks' / 'default'
+settings = base / 'local.json'
+last = base / 'last.json'
+unit = 'backrest-backup-local-default'
+units = pathlib.Path('/etc/systemd/system')
+marker = '# Backrest manager: local scheduled backup\n'
+today = lambda: dt.datetime.now(ZoneInfo('Asia/Shanghai')).date()
+
+def check(p, directory=False):
+    try:
+        s = p.lstat()
+    except FileNotFoundError:
+        return False
+    valid_type = stat.S_ISDIR(s.st_mode) if directory else stat.S_ISREG(s.st_mode) and s.st_nlink == 1
+    if not valid_type or s.st_uid != 0 or s.st_mode & 0o022:
+        raise ValueError(f'路径不安全：{p}')
+    return True
+
+def read(p):
+    return json.loads(p.read_text()) if check(p) else None
+
+def write(p, content, mode=0o600):
+    fd, temporary = tempfile.mkstemp(prefix='.' + p.name + '-', dir=p.parent)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(content)
+        os.replace(temporary, p)
+    finally:
+        if os.path.exists(temporary): os.unlink(temporary)
+
+def ctl(*args, probe=False):
+    return subprocess.run(['systemctl', *args], check=not probe, timeout=30,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL if probe else None).returncode == 0
+
+def owned_units():
+    for suffix in ('service', 'timer'):
+        p = units / f'{unit}.{suffix}'
+        old = p.read_text() if check(p) else None
+        if old is not None and not old.startswith(marker):
+            raise ValueError(f'拒绝管理非本脚本的单元：{p}')
+        yield p, old
+
+def repair(config):
+    if not re.fullmatch(r'/[A-Za-z0-9_./-]+', script):
+        raise ValueError('定时任务的脚本路径不支持空格或特殊字符。')
+    hour, minute = config['hour'], config['minute']
+    desired = [marker + '[Unit]\nDescription=Backrest local backup\n[Service]\nType=oneshot\nUMask=0077\n'
+               + f'ExecStart=/bin/bash {script} --local-backup-scheduled\nTimeoutStartSec=2h\n',
+               marker + '[Unit]\nDescription=Backrest local backup timer\n[Timer]\n'
+               + f'OnCalendar=*-*-* {hour:02}:{minute:02}:00 Asia/Shanghai\nAccuracySec=1s\nPersistent=false\n'
+               + '[Install]\nWantedBy=timers.target\n']
+    pairs = list(owned_units())
+    changed = [(p, content) for (p, old), content in zip(pairs, desired) if old != content]
+    for p, content in changed:
+        write(p, content, 0o644)
+    if changed: ctl('daemon-reload')
+    timer = unit + '.timer'
+    if not ctl('is-enabled', '--quiet', timer, probe=True) or not ctl('is-active', '--quiet', timer, probe=True):
+        ctl('enable', '--now', timer)
+    if changed: ctl('restart', timer)
+    if not ctl('is-active', '--quiet', timer, probe=True) or not ctl('is-enabled', '--quiet', timer, probe=True):
+        raise ValueError('未验证本机备份定时器已启用。')
+    if any(p.read_text() != content for (p, _), content in zip(pairs, desired)):
+        raise ValueError('定时器配置回读不一致。')
+
+def question(prompt, valid, default=None, prefill=False):
+    while True:
+        if prefill and os.isatty(3) and sys.stdout.isatty():
+            import readline
+            with os.fdopen(os.dup(0), 'rb') as original:
+                os.dup2(3, 0)
+                readline.set_startup_hook(lambda: readline.insert_text(default))
+                try:
+                    value = input(prompt)
+                finally:
+                    readline.set_startup_hook()
+                    os.dup2(original.fileno(), 0)
+        else:
+            print(prompt, end='', flush=True)
+            data = bytearray()
+            while (c := os.read(3, 1)) != b'\n':
+                if not c: raise EOFError
+                data.extend(c)
+            value = data.decode()
+        if value == '' and default is not None: value = default
+        if valid(value): return value
+        print('输入无效，请重新输入。')
+
+def validate(d):
+    if not isinstance(d, dict) or any(type(d.get(k)) is not int for k in ('days','keep','hour','minute')) or not (
+        d['days'] in (1,2,3,7,14) and 1 <= d['keep'] <= 100000 and 0 <= d['hour'] <= 23 and 0 <= d['minute'] <= 59):
+        raise ValueError('本机定时备份配置无效。')
+    return dt.date.fromisoformat(d['anchor'])
+
+def app_present():
+    return pathlib.Path(app).is_dir() and not pathlib.Path(app).is_symlink()
+
+try:
+    for parent in reversed((base, *base.parents)):
+        if parent != pathlib.Path('/') and parent.is_symlink(): raise ValueError(f'拒绝符号链接目录：{parent}')
+    for parent in (pathlib.Path(backup), pathlib.Path(backup)/'config', base.parent, base):
+        check(parent, directory=True)
+    config = read(settings)
+    if action == 'summary':
+        if config is not None: validate(config)
+        colored = sys.stdout.isatty() and os.getenv('TERM','dumb') != 'dumb'
+        if config is None:
+            print('\033[31m暂无本机定时备份\033[0m' if colored else '暂无本机定时备份')
+        else:
+            label = '\033[33m本机定时备份\033[0m' if colored else '本机定时备份'
+            print(f"{label} 每 {config['days']} 天，北京时间：{config['hour']}:{config['minute']:02}备份，本地保留 {config['keep']} 份")
+        sys.exit(0)
+    if action == 'configure':
+        if not app_present(): raise ValueError('请先安装 Backrest。')
+        days = question('备份间隔只支持（1 / 2 / 3 / 7 / 14 天，回车默认 2 天：', lambda x: x in ('1','2','3','7','14'), '2')
+        keep = question('本地保留备份数（回车默认 3）：', lambda x: bool(re.fullmatch(r'[1-9][0-9]{0,5}',x)) and int(x)<=100000, '3')
+        hour = question('北京时间几点执行（24 小时制，必填 0–23）：', lambda x: bool(re.fullmatch(r'[0-9]{1,2}',x)) and int(x)<=23)
+        note = '建议与后台备份时间错开'
+        if os.isatty(3) and sys.stdout.isatty() and os.getenv('TERM', 'dumb') != 'dumb':
+            note = f'\001\033[33m\002{note}\001\033[0m\002'
+        minute = question(f'几分执行（0–59，预填 40 可修改；{note}）：', lambda x: bool(re.fullmatch(r'[0-9]{1,2}',x)) and int(x)<=59, '40', prefill=True)
+        new = dict(days=int(days),keep=int(keep),hour=int(hour),minute=int(minute),anchor=today().isoformat())
+        if question('输入小写 yes 保存定时任务，其他输入取消：', lambda _: True) != 'yes':
+            print('已取消，未修改定时配置。'); sys.exit(0)
+    if action in ('repair','run') and (config is None or not app_present()): sys.exit(0)
+    if action == 'remove' and config is None and not any(old is not None for _,old in owned_units()): sys.exit(0)
+    if os.geteuid() != 0: raise ValueError('请以 root 管理本机定时备份。')
+    base.mkdir(parents=True, mode=0o700, exist_ok=True)
+    check(base, directory=True)
+    lock = os.open(base / 'run.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    check(base / 'run.lock')
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    config = read(settings)
+    if action == 'configure':
+        if not app_present(): raise ValueError('Backrest 安装目录已不存在，未保存。')
+        list(owned_units())
+        if config is not None and config['days'] == new['days']: new['anchor'] = validate(config).isoformat()
+        try:
+            repair(new)
+            write(settings, json.dumps(new) + '\n')
+        except Exception:
+            if config is not None: repair(config)
+            else:
+                pairs = list(owned_units())
+                if any(old is not None for _, old in pairs):
+                    ctl('disable', '--now', unit + '.timer')
+                    for p, old in pairs:
+                        if old is not None: p.unlink()
+                    ctl('daemon-reload')
+            raise
+        print('本机定时备份已保存；本次不立即执行。')
+    elif action == 'repair' and config is not None:
+        validate(config); repair(config)
+    elif action == 'run' and config is not None:
+        anchor, date = validate(config), today()
+        elapsed = (date - anchor).days
+        if elapsed >= 0 and elapsed % config['days'] == 0 and read(last) != date.isoformat():
+            subprocess.run(['/bin/bash', script, '--local-backup-produce', str(config['keep'])], check=True)
+            write(last, json.dumps(date.isoformat()) + '\n')
+    elif action == 'remove':
+        pairs = list(owned_units())
+        if ctl('is-active', '--quiet', unit + '.service', probe=True):
+            raise ValueError('本机定时备份正在运行，请稍后再卸载。')
+        if any(old is not None for _,old in pairs):
+            ctl('disable', '--now', unit + '.timer')
+            for p, old in pairs:
+                if old is not None: p.unlink()
+            ctl('daemon-reload')
+        for p in (settings,last):
+            if check(p): p.unlink()
+except (EOFError, KeyboardInterrupt):
+    print('已取消，未修改定时配置。')
+except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as e:
+    print(f'本机定时备份操作未完成：{e}', file=sys.stderr)
+    sys.exit(1)
+PY_LOCAL_SCHEDULE
+}
+
 br_remote_dispatch() {
     [ "$EUID" -eq 0 ] || { echo "❌ 请使用 root 运行远程任务。"; return 1; }
     air_manager_init || return 1
@@ -1631,6 +1846,11 @@ br_remote_dispatch() {
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     case "${1:-}" in
         --remote|--remote-task) br_remote_dispatch "$@" ;;
+        --local-backup-scheduled) [ "$#" -eq 1 ] && air_manager_init && br_local_schedule run ;;
+        --local-backup-produce)
+            [[ $# -eq 2 && $2 =~ ^[1-9][0-9]{0,5}$ ]] && (( $2 <= 100000 )) &&
+                [[ $EUID -eq 0 ]] && air_manager_init && air_locked br_local_produce "$2"
+            ;;
         "") main ;;
         *) echo "❌ 未知参数。" >&2; exit 1 ;;
     esac
