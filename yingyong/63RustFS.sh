@@ -41,8 +41,8 @@ addresses() {
     echo "凭证保存在：$APP_DIR/runtime.env（仅 root 可读）"
 }
 port_input() {
-    local label="$1" default="$2" value
-    read -r -p "$label（回车 $default）：" value >&2 || return 1
+    local label="$1" default="$2" destination="$3" value
+    IFS= read -r -p "$label（回车 $default）：" value >&2 || return 1
     value=${value:-$default}
     [[ "$value" =~ ^[0-9]{1,5}$ ]] && ((10#$value >= 1 && 10#$value <= 65535)) || { echo "端口无效" >&2; return 1; }
     python3 - "$value" <<'PY'
@@ -53,7 +53,29 @@ except OSError: sys.exit('端口已占用，取消安装')
 finally: s.close()
 PY
     [ $? -eq 0 ] || return 1
-    printf '%s' "$value"
+    printf -v "$destination" '%s' "$value"
+}
+bind_input() {
+    local value
+    printf '%s' '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' >&2
+    IFS= read -r value || { echo '已取消，未修改绑定。' >&2; return 1; }
+    case "$value" in
+        ''|127.0.0.1) printf -v "$1" '%s' 127.0.0.1 ;;
+        0.0.0.0)
+            echo '注意：S3 API 和管理控制台将监听所有 IPv4 网卡，请检查防火墙和访问控制。' >&2
+            printf -v "$1" '%s' 0.0.0.0 ;;
+        *) echo '地址无效，只允许 127.0.0.1 或 0.0.0.0；未修改绑定。' >&2; return 1 ;;
+    esac
+}
+verify_bind() {
+    local bind="$1" target mapping
+    for target in 9000 9001; do
+        if ! mapping=$(docker port "$NAME" "$target/tcp") ||
+            [[ ! "$mapping" =~ ^([0-9.]+):[0-9]+$ ]] || [ "${BASH_REMATCH[1]}" != "$bind" ]; then
+            echo "容器端口 $target/tcp 的实际绑定未验证为 $bind。" >&2
+            return 1
+        fi
+    done
 }
 # 仅新安装部署本应用独立的主机日志接收器；不修改 Docker 全局配置或 cron。
 log_runtime_preflight() {
@@ -354,22 +376,31 @@ PYRUNTIMEOWNED
 }
 
 apply_numbered_logging() {
-    local target=${1:-} saved
+    local target="$1" bind="$2" saved recreate_attempted=0
     log_runtime_preflight || return 1
+    if [ -L "$APP_DIR/compose.yaml" ] || [ -L "$APP_DIR/runtime.env" ]; then
+        echo '拒绝更新符号链接配置。' >&2
+        return 1
+    fi
     umask 077
     saved=$(mktemp -d "$APP_DIR/.logging-before.XXXXXXXX") || return 1
     cp -p "$APP_DIR/compose.yaml" "$saved/compose.yaml" || return 1
     cp -p "$APP_DIR/runtime.env" "$saved/runtime.env" || return 1
-    if ! python3 - "$APP_DIR" "$NAME" "$target" <<'PYLOGMIGRATE'
+    if ! python3 - "$APP_DIR" "$NAME" "$target" "$bind" <<'PYLOGMIGRATE'
 import json,os,subprocess,sys,tempfile
 from pathlib import Path
-root=Path(sys.argv[1]);name=sys.argv[2];image=sys.argv[3]
+root=Path(sys.argv[1]);name,image,bind=sys.argv[2:]
 for filename in ('compose.yaml','runtime.env'):
     if (root/filename).is_symlink():raise ValueError('拒绝符号链接配置')
 r=subprocess.run(['docker','compose','-f',str(root/'compose.yaml'),'config','--format','json'],capture_output=True,text=True,check=True)
 config=json.loads(r.stdout)
 service=config.get('services',{}).get(name)
 if not service:raise ValueError('Compose没有预期服务，未修改')
+for target in (9000,9001):
+    mappings=[p for p in service.get('ports',[]) if p.get('target')==target and p.get('protocol','tcp')=='tcp']
+    if len(mappings)!=1 or not str(mappings[0].get('published','')).isdecimal():
+        raise SystemExit(f'容器端口 {target}/tcp 没有唯一固定的宿主机端口，取消更新。')
+    mappings[0]['host_ip']=bind
 # Preserve resolved deployment values; JSON is also valid Compose YAML.
 env=service.setdefault('environment',{})
 if not isinstance(env,dict):raise ValueError('环境格式不支持')
@@ -390,48 +421,49 @@ for filename,content in [('compose.yaml',json.dumps(config,ensure_ascii=False,in
         if os.path.exists(tmp):os.unlink(tmp)
 PYLOGMIGRATE
     then
-        cp -p "$saved/compose.yaml" "$APP_DIR/compose.yaml"
-        cp -p "$saved/runtime.env" "$APP_DIR/runtime.env"
-        echo "日志配置转换失败，原配置已恢复：$saved"; return 1
-    fi
-    if compose config --quiet && write_runtime_logger && start_runtime_logger && compose up -d --force-recreate "$NAME" && healthy; then
-        if [ "$(docker inspect -f '{{.HostConfig.LogConfig.Type}}' "$NAME")" = syslog ] && systemctl is-active --quiet "$NAME-runtime-log.service"; then
+        echo '配置转换失败，未重建容器。' >&2
+    elif compose config --quiet && write_runtime_logger && start_runtime_logger; then
+        recreate_attempted=1
+        if compose up -d --force-recreate "$NAME" && verify_bind "$bind" && healthy &&
+            [ "$(docker inspect -f '{{.HostConfig.LogConfig.Type}}' "$NAME")" = syslog ] && systemctl is-active --quiet "$NAME-runtime-log.service"; then
             echo "编号日志已启用：1.log/2.log/3.log 与 rustfs1.log/rustfs2.log/rustfs3.log。"
             echo "原配置私密备份：$saved；仅新输出写入编号日志，已有日志不读取、不改名、不删除。"
             return 0
         fi
     fi
-    cp -p "$saved/compose.yaml" "$APP_DIR/compose.yaml"
-    cp -p "$saved/runtime.env" "$APP_DIR/runtime.env"
-    compose up -d --force-recreate "$NAME" || echo "恢复旧容器失败，请检查：$saved" >&2
-    echo "新日志配置未验证成功，已恢复旧配置；已有日志和数据未删除。" >&2
+    if ! cp -p "$saved/compose.yaml" "$APP_DIR/compose.yaml" ||
+        ! cp -p "$saved/runtime.env" "$APP_DIR/runtime.env"; then
+        echo "恢复旧配置失败，请从 $saved 手动恢复。" >&2
+        return 1
+    fi
+    if [ "$recreate_attempted" -eq 1 ] && ! compose up -d --force-recreate "$NAME"; then
+        echo "已恢复旧配置，但恢复旧容器失败，请检查：$saved" >&2
+        return 1
+    fi
+    echo "更新未验证成功，已恢复旧配置；已有日志和数据未删除。" >&2
     return 1
 }
 
 install() {
+    local api console bind access secret
     require_docker || return 1
     log_runtime_preflight || return 1
     if installed && ! docker container inspect "$NAME" >/dev/null 2>&1; then
         echo "复用已有部署配置及数据，切换到 $IMAGE 并启用编号日志；保留账号及端口。"
+        bind_input bind || return 1
         confirm || { echo "已取消"; return 0; }
         docker pull "$IMAGE" || return 1
-        apply_numbered_logging "$IMAGE" || return 1
+        apply_numbered_logging "$IMAGE" "$bind" || return 1
         addresses; return 0
     fi
     if [ -e "$APP_DIR" ] || docker container inspect "$NAME" >/dev/null 2>&1; then
         echo "已有目录或容器，不覆盖；完整部署请选2/22更新。"; return 1
     fi
-    local api console bind access secret
-    console=$(port_input "网页端口" 9101) || return 1
-    api=$(port_input "API 端口" 9100) || return 1
+    port_input "网页端口" 9101 console || return 1
+    port_input "API 端口" 9100 api || return 1
     [ "$api" != "$console" ] || { echo "两个端口不能相同"; return 1; }
-    read -r -p "绑定 IPv4（回车 127.0.0.1，仅本机；公网访问填 0.0.0.0）：" bind || return 1
-    bind=${bind:-127.0.0.1}
-    python3 - "$bind" <<'PY'
-import ipaddress,sys
-ipaddress.IPv4Address(sys.argv[1])
-PY
-    [ $? -eq 0 ] || return 1
+    bind_input bind || return 1
+
     access=$(openssl rand -hex 16) || return 1
     secret=$(openssl rand -hex 24) || return 1
     docker pull "$IMAGE" || return 1
@@ -468,6 +500,7 @@ EOF
     compose config --quiet || return 1
     write_runtime_logger && start_runtime_logger || return 1
     compose up -d || { echo "容器启动失败，日志接收器与配置保留供排查。"; return 1; }
+    verify_bind "$bind" || return 1
     healthy || return 1
     systemctl is-active --quiet "$NAME-runtime-log.service" || { echo "日志接收器异常，不能宣称完整安装成功。"; return 1; }
     echo "容器 stdout 运行日志：$APP_DIR/logs/1.log（最新）、2.log、3.log。"
@@ -485,12 +518,14 @@ install_custom_image() {
     install
 }
 update_custom_image() {
+    local bind
     installed || { echo "尚未安装，请先使用1或21安装。"; return 1; }
     require_docker || return 1
     echo "更新自定义镜像及编号日志；保留数据、端口、账号。请先暂停镜像传送并制作一致性备份。"
+    bind_input bind || return 1
     confirm || { echo "已取消"; return 0; }
     docker pull zaixiangjian/rustfs:latest || return 1
-    apply_numbered_logging zaixiangjian/rustfs:latest || return 1
+    apply_numbered_logging zaixiangjian/rustfs:latest "$bind" || return 1
     echo "自定义镜像更新完成"; addresses
 }
 
@@ -533,12 +568,14 @@ print("远端镜像配置摘要与本地一致，推送验证通过。")
 }
 
 update() {
+    local bind
     installed || { echo "尚未安装"; return 1; }
     require_docker || return 1
     echo "更新当前配置镜像及编号日志；保留数据、账号、端口。请先暂停镜像传送并制作一致性备份。"
+    bind_input bind || return 1
     confirm || { echo "已取消"; return 0; }
     compose pull || return 1
-    apply_numbered_logging || return 1
+    apply_numbered_logging '' "$bind" || return 1
     echo "更新完成"; addresses
 }
 
