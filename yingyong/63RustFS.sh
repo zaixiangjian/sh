@@ -373,7 +373,7 @@ PYRUNTIMEREADY
 }
 stop_runtime_logger() {
     local unit="/etc/systemd/system/$NAME-runtime-log.service"
-    [ -e "$unit" ] || return 0
+    [ -e "$unit" ] || [ -L "$unit" ] || return 0
     # 已有/外部服务不自动管理；仅停止本脚本生成且命令一致的接收器，保留文件。
     python3 - "$unit" "$APP_DIR" "$NAME" <<'PYRUNTIMEOWNED'
 import pathlib,sys
@@ -1373,17 +1373,50 @@ replication_menu() {
     done
 }
 uninstall() {
-    installed || { echo "尚未安装"; return 1; }
-    require_docker || return 1
+    local names container_id='' ownership unit="/etc/systemd/system/$NAME-runtime-log.service" endpoint
     if find_replication_tasks; then
         echo "请先在同步子菜单删除全部任务，以移除对应 cron，再卸载。"; return 1
     fi
-    echo "支持卸载 1 号官方镜像或 21 号自定义镜像安装的 RustFS（按实际 Compose 配置）。"
-    echo "将删除 RustFS 容器及 Compose 管理的网络，并停止本脚本专属日志接收器（不改已有 cron）；保留 $APP_DIR 本地数据和配置、/home 备份及 Docker。"
+    if installed; then
+        require_docker || return 1
+        echo "将删除 RustFS 容器及 Compose 管理的网络，并停止本脚本专属日志接收器（不改已有 cron）；保留 $APP_DIR 本地数据和配置、/home 备份及 Docker。"
+        confirm || { echo "已取消"; return 0; }
+        compose down || return 1
+        stop_runtime_logger || return 1
+        echo "已卸载，本地数据和配置目录已保留：$APP_DIR；备份保留。"
+        return 0
+    fi
+
+    echo '安装配置缺失，改为清理可确认归属的 RustFS 残留。'
+    if command -v docker >/dev/null 2>&1; then
+        endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}') || return 1
+        if [[ "$endpoint" != unix://* || -n "${DOCKER_HOST:-}" ]]; then
+            echo '残留清理仅支持本机 Unix socket Docker，未清理。'; return 1
+        fi
+        names=$(docker ps -a --no-trunc --filter "name=^/$NAME\$" --format '{{.ID}}') || {
+            echo '无法查询 Docker 容器，未清理；请先检查 Docker 服务。'; return 1;
+        }
+        if [ -n "$names" ]; then
+            [[ "$names" =~ ^[a-f0-9]{64}$ ]] || { echo '无法唯一确认容器，未清理。'; return 1; }
+            container_id=$names
+            ownership=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/data")}}{{.Source}}{{end}}{{end}}' "$container_id") || return 1
+            if [ "$ownership" != "$NAME|$NAME|$APP_DIR/data" ]; then
+                echo "同名容器不符合本脚本的 Compose 项目和数据挂载，拒绝删除。"; return 1
+            fi
+        fi
+    fi
+    if [ -z "$container_id" ] && [ ! -e "$unit" ] && [ ! -L "$unit" ]; then
+        echo '未发现可清理的 RustFS 容器或专属日志服务。'; return 0
+    fi
+    echo '只删除确认归属的 RustFS 容器，并停止及禁用本脚本的专属日志服务。不会动数据、网络、卷、镜像、Docker 或 cron。'
     confirm || { echo "已取消"; return 0; }
-    compose down || return 1
+    if [ -n "$container_id" ]; then
+        docker rm -f "$container_id" || return 1
+        names=$(docker ps -a --no-trunc --filter "id=$container_id" --format '{{.ID}}') || return 1
+        [ -z "$names" ] || { echo '未能验证容器已删除。'; return 1; }
+    fi
     stop_runtime_logger || return 1
-    echo "已卸载，本地数据和配置目录已保留：$APP_DIR；备份保留。"
+    echo 'RustFS 残留清理完成；未删除本地数据、备份或共享资源。'
 }
 
 change_credentials() (
