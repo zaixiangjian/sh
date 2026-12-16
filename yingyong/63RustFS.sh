@@ -91,7 +91,7 @@ log_runtime_preflight() {
     if [ -e "$unit" ] || [ -L "$unit" ] || [ -n "$fragment" ]; then
         [ -z "$fragment" ] || [ "$fragment" = "$unit" ] || { echo "外部同名日志服务，拒绝覆盖。"; return 1; }
         python3 - "$unit" "$APP_DIR" "$NAME" <<'PYLOGREUSE'
-import pathlib,sys,stat
+import pathlib,subprocess,sys
 p=pathlib.Path(sys.argv[1]);root,app=sys.argv[2:]
 if p.is_symlink() or not p.is_file():raise SystemExit('日志服务文件不安全')
 s=p.stat()
@@ -100,8 +100,23 @@ text=p.read_text()
 expected=f'ExecStart=/usr/bin/python3 {root}/.runtime-log/logger.py {root}/logs {app} /run/{app}-runtime-log/syslog.sock'
 if not text.startswith(f'# Installer-owned numbered runtime logger v1: {app}\n') or expected not in text.splitlines():
     raise SystemExit('非本脚本日志服务，拒绝覆盖')
-helper=pathlib.Path(root)/'.runtime-log'/'logger.py'
-if helper.is_symlink() or not helper.is_file():raise SystemExit('已有日志服务辅助程序缺失或不安全')
+base=pathlib.Path(root)
+helper_dir=base/'.runtime-log'
+helper=helper_dir/'logger.py'
+for directory in (base,helper_dir):
+    if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+        raise SystemExit('日志辅助程序目录不安全，拒绝覆盖')
+if helper.is_symlink() or (helper.exists() and not helper.is_file()):
+    raise SystemExit('已有日志服务辅助程序不安全，拒绝覆盖')
+for item in (helper_dir,helper):
+    if item.exists():
+        metadata=item.stat()
+        if metadata.st_uid!=0 or metadata.st_mode & 0o022:
+            raise SystemExit('已有日志服务辅助程序权限不安全，拒绝覆盖')
+if not helper.exists():
+    state=subprocess.run(['systemctl','show','-p','ActiveState','--value',p.name],capture_output=True,text=True)
+    if state.returncode or state.stdout.strip() not in ('inactive','failed'):
+        raise SystemExit('已有日志服务辅助程序缺失，但服务未确认停止，拒绝自动修复')
 PYLOGREUSE
         [ $? -eq 0 ] || return 1
     fi
@@ -132,7 +147,8 @@ write_runtime_logger() {
     # Owned existing receiver is reused, not rewritten while serving a live socket.
     if [ -f "/etc/systemd/system/$NAME-runtime-log.service" ]; then
         log_runtime_preflight || return 1
-        return 0
+        if [ -f "$APP_DIR/.runtime-log/logger.py" ]; then return 0; fi
+        echo '检测到已停止的 RustFS 日志服务缺少辅助程序，正在重新生成。'
     fi
     [ ! -L "$APP_DIR/.runtime-log" ] && [ ! -L "$APP_DIR/.runtime-log/logger.py" ] || { echo "日志程序路径不能是符号链接"; return 1; }
     mkdir -p -m 700 "$APP_DIR/.runtime-log" || return 1
@@ -375,6 +391,14 @@ PYRUNTIMEOWNED
     fi
 }
 
+discard_logging_rollback() {
+    local saved="$1"
+    rm -f -- "$saved/compose.yaml" "$saved/runtime.env" && rmdir -- "$saved" || {
+        echo "无法清理本次临时回滚目录：$saved" >&2
+        return 1
+    }
+}
+
 apply_numbered_logging() {
     local target="$1" bind="$2" saved recreate_attempted=0
     log_runtime_preflight || return 1
@@ -383,16 +407,20 @@ apply_numbered_logging() {
         return 1
     fi
     umask 077
-    saved=$(mktemp -d "$APP_DIR/.logging-before.XXXXXXXX") || return 1
-    cp -p "$APP_DIR/compose.yaml" "$saved/compose.yaml" || return 1
-    cp -p "$APP_DIR/runtime.env" "$saved/runtime.env" || return 1
+    saved=$(mktemp -d "${TMPDIR:-/var/tmp}/rustfs-rollback.XXXXXXXX") || return 1
+    if ! cp -p "$APP_DIR/compose.yaml" "$saved/compose.yaml" ||
+        ! cp -p "$APP_DIR/runtime.env" "$saved/runtime.env"; then
+        discard_logging_rollback "$saved"
+        echo '无法暂存原配置，未继续更新。' >&2
+        return 1
+    fi
     if ! python3 - "$APP_DIR" "$NAME" "$target" "$bind" <<'PYLOGMIGRATE'
 import json,os,subprocess,sys,tempfile
 from pathlib import Path
 root=Path(sys.argv[1]);name,image,bind=sys.argv[2:]
 for filename in ('compose.yaml','runtime.env'):
     if (root/filename).is_symlink():raise ValueError('拒绝符号链接配置')
-r=subprocess.run(['docker','compose','-f',str(root/'compose.yaml'),'config','--format','json'],capture_output=True,text=True,check=True)
+r=subprocess.run(['docker','compose','-f',str(root/'compose.yaml'),'config','--no-env-resolution','--format','json'],capture_output=True,text=True,check=True)
 config=json.loads(r.stdout)
 service=config.get('services',{}).get(name)
 if not service:raise ValueError('Compose没有预期服务，未修改')
@@ -427,8 +455,9 @@ PYLOGMIGRATE
         if compose up -d --force-recreate "$NAME" && verify_bind "$bind" && healthy &&
             [ "$(docker inspect -f '{{.HostConfig.LogConfig.Type}}' "$NAME")" = syslog ] && systemctl is-active --quiet "$NAME-runtime-log.service"; then
             echo "编号日志已启用：1.log/2.log/3.log 与 rustfs1.log/rustfs2.log/rustfs3.log。"
-            echo "原配置私密备份：$saved；仅新输出写入编号日志，已有日志不读取、不改名、不删除。"
-            return 0
+            echo '仅新输出写入编号日志，已有日志不读取、不改名、不删除。'
+            discard_logging_rollback "$saved"
+            return $?
         fi
     fi
     if ! cp -p "$saved/compose.yaml" "$APP_DIR/compose.yaml" ||
@@ -441,6 +470,7 @@ PYLOGMIGRATE
         return 1
     fi
     echo "更新未验证成功，已恢复旧配置；已有日志和数据未删除。" >&2
+    discard_logging_rollback "$saved"
     return 1
 }
 
@@ -1325,6 +1355,120 @@ uninstall() {
     stop_runtime_logger || return 1
     echo "已卸载，本地数据和配置目录已保留：$APP_DIR；备份保留。"
 }
+
+change_credentials() (
+    local access secret answer saved attempted=0
+    installed || { echo '尚未安装'; return 1; }
+    require_docker || return 1
+    if [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" != true ]; then
+        echo '请先启动 RustFS，再修改账号与密钥。'; return 1
+    fi
+    if [ -L "$APP_DIR/compose.yaml" ] || [ -L "$APP_DIR/runtime.env" ]; then
+        echo '拒绝修改符号链接配置。'; return 1
+    fi
+    IFS= read -r -p '请输入新账号（字母或数字）：' access || { echo '已取消'; return 0; }
+    if [[ ! "$access" =~ ^[a-zA-Z0-9]+$ ]]; then echo '账号格式无效。'; return 1; fi
+    IFS= read -rs -p '请输入新密钥（字母、数字、下划线或连字符）：' secret || { echo; echo '已取消'; return 0; }
+    echo
+    if [[ ! "$secret" =~ ^[a-zA-Z0-9_-]+$ ]] || [ "$secret" = "$access" ]; then echo '密钥格式无效，且不能与账号相同。'; return 1; fi
+    echo '确认后会短暂重建 RustFS 容器；使用旧凭据的 S3 客户端和同步任务需改用新凭据。'
+    if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then
+        printf '\033[33m修改当前的账号与密钥\033[0m\n'
+    else
+        echo '修改当前的账号与密钥'
+    fi
+    printf '%s' '请输入yes确认其他输入默认取消：'
+    IFS= read -r answer && [ "$answer" = yes ] || { echo '已取消'; return 0; }
+
+    umask 077
+    saved=$(mktemp -d "${TMPDIR:-/var/tmp}/rustfs-credentials.XXXXXXXX") || return 1
+    if ! cp -p "$APP_DIR/compose.yaml" "$saved/compose.yaml" || ! cp -p "$APP_DIR/runtime.env" "$saved/runtime.env"; then
+        discard_logging_rollback "$saved"
+        echo '无法暂存原配置，未修改。'; return 1
+    fi
+    if python3 - "$APP_DIR" "$NAME" 3< <(printf '%s\0' "$access" "$secret") <<'PYCREDENTIALS'
+import json, os, re, subprocess, sys, tempfile
+from pathlib import Path
+
+root, name = Path(sys.argv[1]), sys.argv[2]
+keys = ('RUSTFS_ACCESS_KEY', 'RUSTFS_SECRET_KEY')
+values = dict(zip(keys, os.fdopen(3, 'rb').read().decode('ascii').split('\0')))
+compose = root / 'compose.yaml'
+runtime = root / 'runtime.env'
+cmd = ['docker', 'compose', '-p', name, '-f', str(compose), 'config', '--format', 'json']
+
+def config(*flags):
+    return json.loads(subprocess.check_output(cmd + list(flags), stderr=subprocess.DEVNULL))
+
+def write(path, data):
+    fd, tmp = tempfile.mkstemp(dir=root, prefix='.credentials-stage-')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+try:
+    expected = config()
+    expected['services'][name].setdefault('environment', {}).update(values)
+    source = config('--no-env-resolution', '--no-interpolate')
+    service = source['services'][name]
+    env = service.get('environment', {})
+    for key in keys:
+        env.pop(key, None)
+    files = service.setdefault('env_file', [])
+    if not any(Path(entry['path'] if isinstance(entry, dict) else entry) == runtime for entry in files):
+        files.append({'path': str(runtime), 'required': True})
+    lines = runtime.read_bytes().splitlines(keepends=True)
+    key_line = re.compile(rb'^\s*(?:export\s+)?(?:RUSTFS_ACCESS_KEY|RUSTFS_SECRET_KEY)(?:\s*[:=]|\s*$)')
+    text = b''.join(line for line in lines if not key_line.match(line))
+    if text and not text.endswith(b'\n'):
+        text += b'\n'
+    text += ''.join(f'{key}={values[key]}\n' for key in keys).encode('ascii')
+    write(runtime, text)
+    write(compose, (json.dumps(source, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
+    resolved = config()
+    # Compose may retain the env_file declaration alongside the resolved environment.
+    for item in (expected, resolved):
+        item['services'][name].pop('env_file', None)
+    if resolved != expected:
+        raise ValueError('resolved configuration changed unexpectedly')
+except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError):
+    sys.exit('凭据配置校验失败，未重建容器。')
+PYCREDENTIALS
+    then
+        attempted=1
+        if compose up -d --no-deps --pull never --force-recreate "$NAME" && healthy &&
+            python3 - "$NAME" 3< <(printf '%s\0' "$access" "$secret") <<'PYVERIFYCREDENTIALS'
+import json, os, subprocess, sys
+try:
+    access, secret, _ = os.fdopen(3, 'rb').read().decode('ascii').split('\0')
+    container = json.loads(subprocess.check_output(['docker', 'inspect', sys.argv[1]], stderr=subprocess.DEVNULL))[0]
+    env = dict(entry.split('=', 1) for entry in container['Config']['Env'])
+    if (env.get('RUSTFS_ACCESS_KEY'), env.get('RUSTFS_SECRET_KEY')) != (access, secret):
+        raise ValueError('credentials mismatch')
+except (OSError, ValueError, KeyError, IndexError, subprocess.CalledProcessError):
+    sys.exit('容器新凭据回读失败。')
+PYVERIFYCREDENTIALS
+        then
+            discard_logging_rollback "$saved" || return 1
+            echo '账号与密钥已修改，容器已加载新凭据。'
+            return 0
+        fi
+    fi
+    if ! cp -p "$saved/compose.yaml" "$APP_DIR/compose.yaml" || ! cp -p "$saved/runtime.env" "$APP_DIR/runtime.env"; then
+        echo "恢复原配置失败，请从 $saved 手动恢复。" >&2; return 1
+    fi
+    if [ "$attempted" -eq 1 ] && ! { compose up -d --no-deps --pull never --force-recreate "$NAME" && healthy; }; then
+        echo "原配置已恢复，但旧容器未恢复正常，请检查：$saved" >&2; return 1
+    fi
+    discard_logging_rollback "$saved"
+    echo '修改失败，已恢复原配置。' >&2
+    return 1
+)
+
 main() {
     [ "$(id -u)" -eq 0 ] || { echo "请以 root 运行"; return 1; }
     for tool in python3 openssl; do command -v "$tool" >/dev/null || { echo "缺少依赖：$tool"; return 1; }; done
@@ -1345,6 +1489,11 @@ main() {
         echo "5. 状态与地址"
         echo "6. 查看日志"
         echo "9. 卸载"
+        if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then
+            printf '\033[33m10. 修改账号与密钥\033[0m\n'
+        else
+            echo "10. 修改账号与密钥"
+        fi
         echo "21. 自己安装zaixiangjian/rustfs:latest"
         echo "22. 从zaixiangjian更新"
         echo "23. 登录 Docker Hub"
@@ -1362,6 +1511,7 @@ main() {
                    echo "stderr（最新，包含警告）："; tail -n 100 -- "$APP_DIR/logs/${NAME}1.log"
                else docker logs --tail 100 "$NAME"; fi ;;
             9) uninstall ;;
+            10) change_credentials ;;
             21) install_custom_image ;;
             22) update_custom_image ;;
             23) login_docker_hub ;;
