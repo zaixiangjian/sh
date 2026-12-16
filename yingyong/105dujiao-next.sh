@@ -80,55 +80,60 @@ valid_admin_password() {
 prompt_admin_password() {
   local pass=""
   while true; do
-    read -r -p "请输入默认管理员密码 [默认: 随机生成20位强密码]: " pass
+    IFS= read -rs -p "请输入默认管理员密码 [默认: 随机生成20位强密码]: " pass || return 1
+    if [[ -t 0 ]]; then printf '\n' >&2; fi
     if [ -z "${pass}" ]; then
       generate_admin_password
       return 0
     fi
     if valid_admin_password "${pass}"; then
-      echo "${pass}"
+      printf '%s\n' "$pass"
       return 0
     fi
-    error "密码不符合要求：至少 20 位，并包含大写字母、小写字母和数字。"
+    error "密码不符合要求：至少 20 位，并包含大写字母、小写字母和数字。" >&2
   done
 }
 
 compose_cmd() {
-  if docker compose version >/dev/null 2>&1; then
+  if docker compose up --help 2>/dev/null | grep -- '--wait-timeout' >/dev/null; then
     echo "docker compose"
-  elif command -v docker-compose >/dev/null 2>&1; then
+  elif command -v docker-compose >/dev/null 2>&1 && docker-compose up --help 2>/dev/null | grep -- '--wait-timeout' >/dev/null; then
     echo "docker-compose"
   else
-    error "未检测到 docker compose 插件或 docker-compose"
+    error "请安装支持 up --wait 的 Docker Compose v2 插件" >&2
     return 1
   fi
 }
 
 install_docker() {
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    return 0
+    compose_cmd >/dev/null
+    return $?
   fi
 
   if ! command -v docker >/dev/null 2>&1; then
     warn "未检测到 Docker，开始安装 Docker..."
     if command -v apt-get >/dev/null 2>&1; then
-      apt-get update
-      apt-get install -y ca-certificates curl gnupg lsb-release
-      install -m 0755 -d /etc/apt/keyrings
-      curl -fsSL https://download.docker.com/linux/$(. /etc/os-release && echo "$ID")/gpg -o /etc/apt/keyrings/docker.asc
-      chmod a+r /etc/apt/keyrings/docker.asc
-      . /etc/os-release
-      echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/${ID} ${VERSION_CODENAME} stable" > /etc/apt/sources.list.d/docker.list
-      apt-get update
-      apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+      apt-get update || return 1
+      apt-get install -y ca-certificates curl gnupg lsb-release || return 1
+      install -m 0755 -d /etc/apt/keyrings || return 1
+      local ID VERSION_CODENAME arch
+      . /etc/os-release || return 1
+      [[ -n ${ID:-} && -n ${VERSION_CODENAME:-} ]] || return 1
+      arch=$(dpkg --print-architecture) || return 1
+      curl -fsSL "https://download.docker.com/linux/${ID}/gpg" -o /etc/apt/keyrings/docker.asc || return 1
+      chmod a+r /etc/apt/keyrings/docker.asc || return 1
+      printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/%s %s stable\n' "$arch" "$ID" "$VERSION_CODENAME" > /etc/apt/sources.list.d/docker.list || return 1
+      apt-get update || return 1
+      apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin || return 1
     elif command -v dnf >/dev/null 2>&1; then
-      dnf install -y dnf-plugins-core curl
-      dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo
-      dnf install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+      dnf install -y dnf-plugins-core curl || return 1
+      dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo || return 1
+      dnf install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin || return 1
     elif command -v yum >/dev/null 2>&1; then
-      yum install -y yum-utils curl
-      yum-config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo
-      yum install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+      yum install -y yum-utils curl || return 1
+      yum-config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo || return 1
+      yum install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin || return 1
     else
       error "无法自动安装 Docker：未识别的包管理器"
       return 1
@@ -176,8 +181,8 @@ services:
       TZ: ${TZ}
       DJ_DEFAULT_ADMIN_USERNAME: ${DJ_DEFAULT_ADMIN_USERNAME}
       DJ_DEFAULT_ADMIN_PASSWORD: ${DJ_DEFAULT_ADMIN_PASSWORD}
-    expose:
-      - "8080"
+    ports:
+      - "${DUJIAO_HOST_BIND:-127.0.0.1}:${APP_PORT}:8080"
     volumes:
       - ./config/config.yml:/app/config.yml:ro
       - ./data/db:/app/db
@@ -191,20 +196,6 @@ services:
       interval: 10s
       timeout: 3s
       retries: 10
-    networks:
-      - dujiao-net
-
-  dujiao-next-proxy:
-    image: nginx:1.27-alpine
-    container_name: dujiao-next-proxy
-    restart: unless-stopped
-    ports:
-      - "${DUJIAO_HOST_BIND:+${DUJIAO_HOST_BIND}:}${APP_PORT}:80"
-    volumes:
-      - ./data/admin-assets/dujiao-next-proxy.conf:/etc/nginx/conf.d/default.conf:ro
-    depends_on:
-      dujiao-next:
-        condition: service_healthy
     networks:
       - dujiao-net
 
@@ -335,49 +326,26 @@ write_env_file() {
   local redis_pass="$5"
   local bind="$6"
 
-  cat > "${APP_DIR}/${ENV_FILE}" <<EOF
+  local quoted_user quoted_pass
+  quoted_user=${admin_user//\'/\\\'}
+  quoted_pass=${admin_pass//\'/\\\'}
+  (umask 077; cat > "${APP_DIR}/${ENV_FILE}" <<EOF
 IMAGE_REPO=${image_repo}
 TAG=latest
 TZ=Asia/Shanghai
 APP_PORT=${app_port}
 DUJIAO_HOST_BIND=${bind}
-DJ_DEFAULT_ADMIN_USERNAME=${admin_user}
-DJ_DEFAULT_ADMIN_PASSWORD=${admin_pass}
+DJ_DEFAULT_ADMIN_USERNAME='${quoted_user}'
+DJ_DEFAULT_ADMIN_PASSWORD='${quoted_pass}'
 REDIS_PASSWORD=${redis_pass}
 EOF
+  ) || return 1
   chmod 600 "${APP_DIR}/${ENV_FILE}"
 }
 
-write_proxy_conf() {
-  mkdir -p "${APP_DIR}/data/admin-assets"
-  if [ -d "${APP_DIR}/data/admin-assets/dujiao-next-proxy.conf" ]; then
-    rm -rf "${APP_DIR}/data/admin-assets/dujiao-next-proxy.conf"
-  fi
-  cat > "${APP_DIR}/data/admin-assets/dujiao-next-proxy.conf" <<'NGINX'
-server {
-    listen 80;
-    server_name _;
-
-    client_max_body_size 20m;
-
-    location / {
-        proxy_pass http://dujiao-next:8080;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-    }
-}
-NGINX
-}
-
 ensure_dirs() {
-  mkdir -p "${APP_DIR}/config" "${APP_DIR}/data/db" "${APP_DIR}/data/uploads" "${APP_DIR}/data/logs" "${APP_DIR}/data/redis" "${APP_DIR}/data/admin-assets"
+  mkdir -p "${APP_DIR}/config" "${APP_DIR}/data/db" "${APP_DIR}/data/uploads" "${APP_DIR}/data/logs" "${APP_DIR}/data/redis" || return 1
   chmod -R 0777 "${APP_DIR}/data/logs" "${APP_DIR}/data/db" "${APP_DIR}/data/uploads" "${APP_DIR}/data/redis"
-  write_proxy_conf
 }
 
 show_status() {
@@ -400,239 +368,286 @@ show_status() {
   echo
 }
 
-dujiao_proxy_manual_hint() {
-  warn '安装/更新或可信代理同步失败，请手动获取实际地址，核对 config/config.yml 的 server.trusted_proxies：'
-  cat <<'HINT'
-docker inspect dujiao-next dujiao-next-proxy --format '{{.Name}} {{range $name, $net := .NetworkSettings.Networks}}网络={{$name}} IP={{$net.IPAddress}} 网关={{$net.Gateway}} {{end}}'
-HINT
+dujiao_read_bind() {
+  local -n result=$1
+  IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' result || return 1
+  result=${result:-127.0.0.1}
+  case "$result" in
+    127.0.0.1) ;;
+    0.0.0.0) warn '将监听所有 IPv4 网卡；请确认防火墙和访问控制。' ;;
+    *) error '绑定地址无效。'; return 1 ;;
+  esac
 }
 
-dujiao_sync_trusted_proxies() {
-  python3 - "$APP_DIR/$CONFIG_FILE" <<'PY_PROXY'
-import subprocess,json,ipaddress,pathlib,re
-p=pathlib.Path(__import__('sys').argv[1])
-items=json.loads(subprocess.run(['docker','inspect','dujiao-next','dujiao-next-proxy'],check=True,capture_output=True,text=True).stdout)
-byname={x['Name'].lstrip('/'):x for x in items}
-app=byname['dujiao-next']['NetworkSettings']['Networks']; proxy=byname['dujiao-next-proxy']['NetworkSettings']['Networks']
-common=set(app)&set(proxy)
-if len(common)!=1:raise ValueError('无法唯一确定应用与代理的共同网络')
-net=proxy[common.pop()]; addresses=[]
-for key in ['IPAddress','Gateway','GlobalIPv6Address','IPv6Gateway']:
- value=net.get(key)
- if value:
-  ip=ipaddress.ip_address(value)
-  if ip.is_unspecified or ip.is_loopback:raise ValueError('代理地址异常')
-  addresses.append(str(ip)+'/'+str(ip.max_prefixlen))
-if not net.get('IPAddress') or not net.get('Gateway'):raise ValueError('代理IPv4或网关为空')
-if p.is_symlink() or not p.is_file():raise ValueError('配置文件不存在或是符号链接')
-text=p.read_text(); lines=text.splitlines(True)
-starts=[i for i,l in enumerate(lines) if re.match(r'^server:\s*(?:#.*)?$',l.strip('\n'))]
-if len(starts)!=1:raise ValueError('server配置结构不明确')
-a=starts[0]+1;b=next((i for i in range(a,len(lines)) if re.match(r'^[^\s#][^:]*:',lines[i])),len(lines))
-keys=[i for i in range(a,b) if re.match(r'^\s+trusted_proxies:\s*(?:#.*)?$',lines[i].rstrip('\n'))]
-if len(keys)!=1:raise ValueError('trusted_proxies不是受支持的块列表，请人工核对')
-k=keys[0];end=k+1
-while end<b and (re.match(r'^\s*-\s+',lines[end]) or not lines[end].strip() or lines[end].lstrip().startswith('#')):end+=1
-old=lines[k+1:end]; indent=re.match(r'^(\s*)',lines[k]).group(1)
-kept=[l for l in old if '# dujiao-managed-proxy' not in l]
-existing=set()
-for l in kept:
- m=re.match(r'^\s*-\s*[\'"]?([^\s\'"#]+)',l)
- if m:existing.add(m.group(1))
-added=[indent+'- '+v+' # dujiao-managed-proxy\n' for v in dict.fromkeys(addresses) if v not in existing]
-new=''.join(lines[:k+1]+kept+added+lines[end:])
-# Preserve inode for the existing Docker file bind mount. Do not print configuration/secrets.
-if new!=text:
- with p.open('r+') as f:
-  f.write(new);f.truncate();f.flush();__import__('os').fsync(f.fileno())
-print('可信代理已核对：'+', '.join(addresses))
-PY_PROXY
-  local rc=$?
-  [ "$rc" -eq 0 ] || return "$rc"
-  docker restart dujiao-next >/dev/null || return 1
-}
+# Stage and validate before stopping the old proxy. Use the original project
+# directory so relative mounts and Compose project identity do not change.
+dujiao_apply() (
+  local bind="$1" image_repo="$2" mode="$3" dc work legacy=0 old_image='' old_id='' proxy_id='' proxy_running='' app_running='' port
+  local -a changed=() old next rollback dc_args
+  unset DUJIAO_HOST_BIND IMAGE_REPO APP_PORT TAG REDIS_PASSWORD DJ_DEFAULT_ADMIN_USERNAME DJ_DEFAULT_ADMIN_PASSWORD
+  cd "$APP_DIR" || return 1
+  dc="$(compose_cmd)" || return 1
+  read -r -a dc_args <<< "$dc"
+  work="$(mktemp -d "${TMPDIR:-/tmp}/dujiao-update.XXXXXXXX")" || return 1
+  trap 'if [ -n "$work" ]; then rm -rf -- "$work"; fi' EXIT
+  old=("${dc_args[@]}" --env-file "$APP_DIR/$ENV_FILE" -f "$APP_DIR/$COMPOSE_SQLITE")
+  next=("${dc_args[@]}" --project-directory "$APP_DIR" --env-file "$work/$ENV_FILE" -f "$work/$COMPOSE_SQLITE")
+  cp -p -- "$ENV_FILE" "$COMPOSE_SQLITE" "$CONFIG_FILE" "$work/" && mv -- "$work/${CONFIG_FILE##*/}" "$work/original-config" || return 1
+  if grep -q '^  dujiao-next-proxy:' "$COMPOSE_SQLITE"; then legacy=1; fi
+  python3 - "$work" "$ENV_FILE" "$COMPOSE_SQLITE" "$bind" "$image_repo" "$legacy" <<'PY_DIRECT' || return 1
+import pathlib,re,sys
+d,env,compose,bind,repo,legacy=sys.argv[1:]
+d=pathlib.Path(d)
+e=d/env
+s=e.read_text()
+c=d/compose
+t=c.read_text()
+if not bind:
+    binds=re.findall(r'^DUJIAO_HOST_BIND=(.*)$',s,re.M)
+    bind=(binds[-1] if binds else '') or ('0.0.0.0' if legacy=='1' else '127.0.0.1')
+    if legacy=='1' and '      - "${APP_PORT}:80"' in t.splitlines():
+        bind='0.0.0.0'
+if bind not in ('127.0.0.1','0.0.0.0'):
+    sys.exit('已保存的绑定地址无法识别，未修改。')
+def set_key(text,key,value):
+    text=re.sub(r'^'+key+r'=.*\n?', '', text, flags=re.M)
+    return text.rstrip('\n')+'\n'+key+'='+value+'\n'
+s=set_key(s,'DUJIAO_HOST_BIND',bind)
+if repo:
+    s=set_key(s,'IMAGE_REPO',repo)
+e.write_text(s)
+mapping='    ports:\n      - "${DUJIAO_HOST_BIND:-127.0.0.1}:${APP_PORT}:8080"\n'
+if legacy=='1':
+    p=re.search(r'^  dujiao-next-proxy:\n(?:[ \t]+[^\n]*\n|\n)*',t,re.M)
+    old_ports=('      - "${APP_PORT}:80"','      - "${DUJIAO_HOST_BIND:+${DUJIAO_HOST_BIND}:}${APP_PORT}:80"')
+    expose='    expose:\n      - "8080"\n'
+    if not p or '    container_name: dujiao-next-proxy\n' not in p[0] or not any(x in p[0].splitlines() for x in old_ports) or t.count(expose)!=1:
+        sys.exit('无法识别旧代理布局，未自动迁移。')
+    t=(t[:p.start()]+t[p.end():]).replace(expose,mapping)
+    c.write_text(t)
+elif t.count(mapping)!=1:
+    sys.exit('无法识别 Dujiao-Next 端口映射，未修改。')
+PY_DIRECT
+  bind=$(awk -F= '$1=="DUJIAO_HOST_BIND" {print $2}' "$work/$ENV_FILE") || return 1
+  port=$(awk -F= '$1=="APP_PORT" {v=$2} END {print v}' "$work/$ENV_FILE") || return 1
+  [[ $port =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || { error '宿主机端口无效。'; return 1; }
+  local images redis_image app_image
+  images=$("${next[@]}" config --format json | python3 -c '
+import json,re,sys
+s=json.load(sys.stdin)["services"]
+if set(s)!={"dujiao-next","redis"} or any("build" in v for v in s.values()):
+    sys.exit("Compose 包含非预期服务或构建配置，未拉取或启动。")
+a=s["dujiao-next"]["image"]; r=s["redis"]["image"]
+if r!="redis:7-alpine" or not re.fullmatch(r"(?:zaixiangjian|dujiaonext)/dujiao-next:[A-Za-z0-9_][A-Za-z0-9_.-]*",a):
+    sys.exit("Compose 镜像不在脚本允许的范围内。")
+print(a,r)
+') || return 1
+  read -r app_image redis_image <<< "$images"
+  if [[ $mode == restore || $mode == restore-check ]]; then
+    local image
+    for image in "$app_image" "$redis_image"; do
+      docker image inspect "$image" >/dev/null 2>&1 || { error "本地缺少 $image；恢复不会自动拉镜像，请准备后重试。"; return 1; }
+    done
+    if [ "$mode" = restore-check ]; then return 0; fi
+  elif [ "$mode" = update ] || ! docker image inspect "$app_image" >/dev/null 2>&1; then
+    "${next[@]}" pull --policy always dujiao-next || { error '拉取 Dujiao-Next 镜像失败，未修改部署。'; return 1; }
+  fi
+  if [ "$mode" != restore ] && ! docker image inspect "$redis_image" >/dev/null 2>&1; then
+    "${next[@]}" pull --policy missing redis || { error '本地缺少 Redis 镜像且拉取失败，未修改部署。'; return 1; }
+  fi
+  if [ "$legacy" -eq 1 ]; then
+    proxy_id=$("${old[@]}" ps -a -q dujiao-next-proxy) || return 1
+    if [ -n "$proxy_id" ]; then
+      proxy_running=$(docker inspect -f '{{.State.Running}}' "$proxy_id") || return 1
+    fi
+    warn "正在迁移旧 nginx 入口（宿主机端口 ${port} 不变），访问可能短暂中断。"
+  fi
+  old_id=$("${old[@]}" ps -a -q dujiao-next) || return 1
+  if [ -n "$old_id" ]; then
+    old_image=$(docker inspect -f '{{.Image}}' "$old_id") || return 1
+    app_running=$(docker inspect -f '{{.State.Running}}' "$old_id") || return 1
+  fi
+  if [ -n "$old_image" ]; then
+    printf 'services:\n  dujiao-next:\n    image: "%s"\n' "$old_image" > "$work/rollback.yml" || return 1
+  fi
+  dujiao_rollback() {
+    error '启动或验证失败，正在恢复原部署。'
+    local ok=0 f
+    for f in "${changed[@]}"; do cp -p -- "$work/original/$f" "$f" || ok=1; done
+    if ! cmp -s "$work/original-config" "$CONFIG_FILE"; then
+      cp -- "$work/original-config" "$CONFIG_FILE" || ok=1
+    fi
+    if [ "$app_running" = true ]; then
+      rollback=("${old[@]}" -f "$work/rollback.yml")
+      "${rollback[@]}" up -d --pull never --no-deps dujiao-next || ok=1
+    elif [ -n "$old_id" ]; then
+      "${old[@]}" stop dujiao-next || ok=1
+    else
+      "${next[@]}" rm -sf dujiao-next || ok=1
+    fi
+    if [ "$proxy_running" = true ]; then docker start "$proxy_id" >/dev/null || ok=1; fi
+    if [ "$ok" -ne 0 ]; then error "回滚不完整，私有配置备份保留在：$work"; work=''; fi
+    return 1
+  }
+  mkdir "$work/original" && cp -p -- "$ENV_FILE" "$COMPOSE_SQLITE" "$work/original/" || return 1
+  if [ "$proxy_running" = true ]; then
+    docker stop "$proxy_id" >/dev/null || return 1
+  fi
+  if [ "$legacy" -eq 1 ]; then
+    # Match only the old script's tagged IP entries. Keep all user entries.
+    sed -E '/^[[:space:]]*-[[:space:]]*[0-9A-Fa-f:.]+\/(32|128)[[:space:]]+# dujiao-managed-proxy[[:space:]]*$/d' "$work/original-config" > "$work/clean-config" &&
+      { cmp -s "$work/clean-config" "$CONFIG_FILE" || cp -- "$work/clean-config" "$CONFIG_FILE"; } || { dujiao_rollback; return 1; }
+  fi
+  "${next[@]}" up -d --no-build --pull never --wait --wait-timeout 120 &&
+    "${next[@]}" port dujiao-next 8080 | grep -Fxq "$bind:$((10#$port))" || { dujiao_rollback; return 1; }
+  local f
+  for f in "$COMPOSE_SQLITE" "$ENV_FILE"; do
+    if ! cmp -s "$work/$f" "$f"; then
+      changed+=("$f")
+      cp -p -- "$work/$f" "$f" || { dujiao_rollback; return 1; }
+    fi
+  done
+  if [ -n "$proxy_id" ]; then
+    docker rm "$proxy_id" >/dev/null || warn '旧代理已停止，但未能删除；不影响新端口。'
+  fi
+  if [ "$mode" != install ]; then
+    printf '访问地址：http://%s:%s\n' "${bind/0.0.0.0/服务器IP}" "$((10#$port))"
+  fi
+  return 0
+)
 
 install_dujiao() {
   local image_repo="${1:-${CUSTOM_IMAGE_REPO}}"
   local mode_name="${2:-镜像}"
   require_root
   local bind
-  IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' bind || return 1
-  bind=${bind:-127.0.0.1}
-  [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { error '绑定地址无效。'; return 1; }
-  install_docker
+  dujiao_read_bind bind || return 1
+  install_docker || return 1
 
   local app_port admin_path admin_user admin_pass redis_pass app_secret jwt_secret user_jwt_secret
   if [ -e "${APP_DIR}/${COMPOSE_SQLITE}" ]; then
     warn "检测到 ${APP_DIR} 已存在，安装操作将保留现有配置并切换/启动服务。"
-    read -r -p "是否继续？[Y/n]: " yn
+    IFS= read -r -p "是否继续？[Y/n]: " yn || return 1
     case "${yn:-Y}" in
       y|Y) ;;
       *) return 0 ;;
     esac
-    ensure_dirs
-    write_compose_file
-    if [ -f "${APP_DIR}/${ENV_FILE}" ]; then
-      if grep -q "^IMAGE_REPO=" "${APP_DIR}/${ENV_FILE}"; then
-        sed -i "s#^IMAGE_REPO=.*#IMAGE_REPO=${image_repo}#" "${APP_DIR}/${ENV_FILE}"
-      else
-        sed -i "1iIMAGE_REPO=${image_repo}" "${APP_DIR}/${ENV_FILE}"
-      fi
-      if grep -q '^DUJIAO_HOST_BIND=' "${APP_DIR}/${ENV_FILE}"; then
-        sed -i "s/^DUJIAO_HOST_BIND=.*/DUJIAO_HOST_BIND=${bind}/" "${APP_DIR}/${ENV_FILE}" || return 1
-      else
-        printf '\nDUJIAO_HOST_BIND=%s\n' "$bind" >> "${APP_DIR}/${ENV_FILE}" || return 1
-      fi
-    else
-      read -r -p "请输入公网访问端口 [默认: ${DEFAULT_PORT}]: " app_port
-      app_port="${app_port:-${DEFAULT_PORT}}"
-      read -r -p "请输入默认管理员账号 [默认: admin]: " admin_user
-      admin_user="${admin_user:-admin}"
-      admin_pass="$(prompt_admin_password)"
-      redis_pass="$(rand_hex)"
-      write_env_file "${image_repo}" "${app_port}" "${admin_user}" "${admin_pass}" "${redis_pass}" "$bind"
-    fi
+    [ -f "${APP_DIR}/${ENV_FILE}" ] || { error '现有部署缺少环境文件，未覆盖配置。'; return 1; }
   else
-    read -r -p "请输入公网访问端口 [默认: ${DEFAULT_PORT}]: " app_port
+    read -r -p "请输入宿主机访问端口 [默认: ${DEFAULT_PORT}]: " app_port || return 1
     app_port="${app_port:-${DEFAULT_PORT}}"
+    [[ $app_port =~ ^[0-9]{1,5}$ ]] && ((10#$app_port >= 1 && 10#$app_port <= 65535)) || { error '宿主机端口无效。'; return 1; }
+    app_port=$((10#$app_port))
     local default_admin_path
     default_admin_path="/dj-mgmt-$(random_lower 6)"
-    read -r -p "请输入后台入口路径 [默认: ${default_admin_path}]: " admin_path
+    IFS= read -r -p "请输入后台入口路径 [默认: ${default_admin_path}]: " admin_path || return 1
     if [ -z "${admin_path}" ]; then
       admin_path="${default_admin_path}"
     fi
     [[ "${admin_path}" == /* ]] || admin_path="/${admin_path}"
-    read -r -p "请输入默认管理员账号 [默认: admin]: " admin_user
+    [[ $admin_path =~ ^/[A-Za-z0-9._~/-]+$ ]] || { error '后台入口必须是普通 URL 路径，不能含空格、引号或查询参数。'; return 1; }
+    IFS= read -r -p "请输入默认管理员账号 [默认: admin]: " admin_user || return 1
     admin_user="${admin_user:-admin}"
-    admin_pass="$(prompt_admin_password)"
+    admin_pass="$(prompt_admin_password)" || return 1
 
     redis_pass="$(rand_hex)"
     app_secret="$(rand_hex)"
     jwt_secret="$(rand_hex)"
     user_jwt_secret="$(rand_hex)"
 
-    ensure_dirs
-    write_env_file "${image_repo}" "${app_port}" "${admin_user}" "${admin_pass}" "${redis_pass}" "$bind"
-    write_config_file "${redis_pass}" "${app_secret}" "${jwt_secret}" "${user_jwt_secret}" "${admin_path}"
-    write_compose_file
+    ensure_dirs || return 1
+    write_env_file "${image_repo}" "${app_port}" "${admin_user}" "${admin_pass}" "${redis_pass}" "$bind" || return 1
+    write_config_file "${redis_pass}" "${app_secret}" "${jwt_secret}" "${user_jwt_secret}" "${admin_path}" || return 1
+    write_compose_file || return 1
   fi
-  cd "${APP_DIR}"
-  local dc
-  dc="$(compose_cmd)"
-  ${dc} --env-file "${ENV_FILE}" -f "${COMPOSE_SQLITE}" pull || { dujiao_proxy_manual_hint; return 1; }
-  ${dc} --env-file "${ENV_FILE}" -f "${COMPOSE_SQLITE}" up -d || { dujiao_proxy_manual_hint; return 1; }
-  dujiao_sync_trusted_proxies || { dujiao_proxy_manual_hint; return 1; }
+  dujiao_apply "$bind" "$image_repo" install || return 1
 
   success "Dujiao-Next ${mode_name}安装/启动完成"
   echo
   app_port="$(grep -E '^APP_PORT=' "${APP_DIR}/${ENV_FILE}" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
   admin_path="$(grep -E '^web:[[:space:]]*$|^[[:space:]]*admin_path:' "${APP_DIR}/${CONFIG_FILE}" 2>/dev/null | awk -F': ' '/admin_path:/ {gsub(/"/, "", $2); print $2; exit}' || true)"
-  admin_user="$(grep -E '^DJ_DEFAULT_ADMIN_USERNAME=' "${APP_DIR}/${ENV_FILE}" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
-  admin_pass="$(grep -E '^DJ_DEFAULT_ADMIN_PASSWORD=' "${APP_DIR}/${ENV_FILE}" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
+
   echo "访问地址：http://${bind/0.0.0.0/服务器IP}:${app_port:-${DEFAULT_PORT}}"
   [ -n "${admin_path}" ] && echo "后台路径：http://${bind/0.0.0.0/服务器IP}:${app_port:-${DEFAULT_PORT}}${admin_path}"
-  [ -n "${admin_user}" ] && echo "默认管理员账号：${admin_user}"
-  [ -n "${admin_pass}" ] && echo "默认管理员密码：${admin_pass}"
+  [ -n "${admin_user:-}" ] && printf '默认管理员账号：%s\n' "$admin_user"
+  [ -n "${admin_pass:-}" ] && printf '默认管理员密码：%s\n' "$admin_pass"
   echo "安装目录：${APP_DIR}"
   echo "配置文件：${APP_DIR}/${CONFIG_FILE}"
   echo "镜像：${image_repo}:latest"
-  echo "更新命令：bash /root/dujiao-next.sh 选择 2或者12"
+  echo "更新命令：bash /root/yingyong/105dujiao-next.sh 选择 2 或 12"
 }
 
 update_dujiao() {
   local image_repo="${1:-}"
   require_root
   local bind
-  IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' bind || return 1
-  bind=${bind:-127.0.0.1}
-  [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { error '绑定地址无效。'; return 1; }
-  install_docker
+  dujiao_read_bind bind || return 1
+  install_docker || return 1
   if [ ! -f "${APP_DIR}/${COMPOSE_SQLITE}" ]; then
     error "未找到 ${APP_DIR}/${COMPOSE_SQLITE}，请先安装"
     return 1
   fi
-  if [ -n "${image_repo}" ]; then
-    if grep -q "^IMAGE_REPO=" "${APP_DIR}/${ENV_FILE}"; then
-      sed -i "s#^IMAGE_REPO=.*#IMAGE_REPO=${image_repo}#" "${APP_DIR}/${ENV_FILE}"
-    else
-      sed -i "1iIMAGE_REPO=${image_repo}" "${APP_DIR}/${ENV_FILE}"
-    fi
-  elif ! grep -q "^IMAGE_REPO=" "${APP_DIR}/${ENV_FILE}"; then
-    sed -i "1iIMAGE_REPO=${CUSTOM_IMAGE_REPO}" "${APP_DIR}/${ENV_FILE}"
-  fi
-  cd "${APP_DIR}"
-  local dc
-  dc="$(compose_cmd)"
-  if grep -Fq '      - "${APP_PORT}:80"' "$COMPOSE_SQLITE"; then
-    sed -i 's/^      - "${APP_PORT}:80"$/      - "${DUJIAO_HOST_BIND:+${DUJIAO_HOST_BIND}:}${APP_PORT}:80"/' "$COMPOSE_SQLITE" || return 1
-  fi
-  grep -Fq '      - "${DUJIAO_HOST_BIND:+${DUJIAO_HOST_BIND}:}${APP_PORT}:80"' "$COMPOSE_SQLITE" || { error '无法识别宿主机端口映射，未更新。'; return 1; }
-  ${dc} --env-file "${ENV_FILE}" -f "${COMPOSE_SQLITE}" pull || { dujiao_proxy_manual_hint; return 1; }
-  DUJIAO_HOST_BIND="$bind" ${dc} --env-file "${ENV_FILE}" -f "${COMPOSE_SQLITE}" up -d || { dujiao_proxy_manual_hint; return 1; }
-  if grep -q '^DUJIAO_HOST_BIND=' "${APP_DIR}/${ENV_FILE}"; then
-    sed -i "s/^DUJIAO_HOST_BIND=.*/DUJIAO_HOST_BIND=${bind}/" "${APP_DIR}/${ENV_FILE}" || return 1
-  else
-    printf '\nDUJIAO_HOST_BIND=%s\n' "$bind" >> "${APP_DIR}/${ENV_FILE}" || return 1
-  fi
-  dujiao_sync_trusted_proxies || { dujiao_proxy_manual_hint; return 1; }
+  dujiao_apply "$bind" "$image_repo" update || return 1
   success "更新完成"
 }
 
 
 docker_login() {
   require_root
-  install_docker
+  install_docker || return 1
   docker login
 }
 
 push_custom_image() {
   require_root
-  install_docker
+  install_docker || return 1
   local src_image="${OFFICIAL_IMAGE_REPO}:latest"
   local dst_image="${CUSTOM_IMAGE_REPO}:latest"
 
   warn "将官方镜像 ${src_image} 打标签为 ${dst_image} 后推送。"
   warn "已有同名目标标签会更新，不直接推送旧的目标镜像。"
   warn "请确认已执行 3 登录 Docker，并且当前账号有 ${CUSTOM_IMAGE_REPO} 的推送权限。"
-  read -r -p "确认推送？[y/N]: " yn
+  IFS= read -r -p "确认推送？[y/N]: " yn || return 1
   case "${yn:-N}" in
     y|Y) ;;
     *) warn "已取消推送"; return 0 ;;
   esac
   if ! docker image inspect "$src_image" >/dev/null 2>&1; then
-    warn "本地没有 ${src_image}，先拉取官方镜像..."
-    docker pull "$src_image" || { error '官方镜像拉取失败，未打标签或推送'; return 1; }
+    error "本地没有 ${src_image}，未自动拉取或推送；请先显式安装或更新官方镜像。"
+    return 1
   fi
   docker tag "$src_image" "$dst_image" || { error '打标签失败，未推送'; return 1; }
   docker push "$dst_image" || { error '镜像推送失败'; return 1; }
   success "已打标签并推送镜像：${dst_image}"
 }
 
-is_stack_running() {
-  command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -Eq '^(dujiao-next|dujiaonext-redis)$'
-}
+stop_stack() (
+  [ -f "${APP_DIR}/${COMPOSE_SQLITE}" ] || return 0
+  cd "$APP_DIR" || return 1
+  local dc
+  dc="$(compose_cmd)" || return 1
+  ${dc} --env-file "$ENV_FILE" -f "$COMPOSE_SQLITE" down
+)
 
-stop_stack() {
-  if [ -f "${APP_DIR}/${COMPOSE_SQLITE}" ] && command -v docker >/dev/null 2>&1; then
-    cd "${APP_DIR}"
-    local dc
-    dc="$(compose_cmd 2>/dev/null || true)"
-    if [ -n "${dc}" ]; then
-      ${dc} --env-file "${ENV_FILE}" -f "${COMPOSE_SQLITE}" down || true
-      return 0
-    fi
-  fi
-  docker stop dujiao-next dujiaonext-redis >/dev/null 2>&1 || true
-}
+dujiao_running_ids() (
+  cd "$APP_DIR" || return 1
+  local dc
+  dc="$(compose_cmd)" || return 1
+  # Proxy first when stopping; callers restart in reverse order.
+  local rows name id service
+  rows=$(${dc} --env-file "$ENV_FILE" -f "$COMPOSE_SQLITE" ps --format '{{.Service}} {{.ID}}' --no-trunc) || return 1
+  for name in dujiao-next-proxy dujiao-next redis; do
+    while read -r service id; do
+      if [[ $service == "$name" && -n $id ]]; then printf '%s\n' "$id"; fi
+    done <<< "$rows"
+  done
+)
 
-start_stack() {
-  if [ -f "${APP_DIR}/${COMPOSE_SQLITE}" ]; then
-    install_docker
-    cd "${APP_DIR}"
-    local dc
-    dc="$(compose_cmd)"
-    ${dc} --env-file "${ENV_FILE}" -f "${COMPOSE_SQLITE}" up -d
-  fi
+dujiao_restart_ids() {
+  local -a ids=("$@")
+  local i rc=0
+  for ((i=${#ids[@]}-1; i>=0; i--)); do docker start "${ids[i]}" >/dev/null || rc=1; done
+  return "$rc"
 }
 
 backup_dujiao() {
@@ -642,115 +657,131 @@ backup_dujiao() {
     return 1
   fi
 
-  mkdir -p "${BACKUP_DIR}"
-  local ts archive was_running=0
-  ts="$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "${BACKUP_DIR}" || return 1
+  local ts archive rows tmp id rc=0
+  local -a running=() stopped=()
+  rows=$(dujiao_running_ids) || { error '无法确认容器状态，未打包。'; return 1; }
+  if [ -n "$rows" ]; then mapfile -t running <<< "$rows"; fi
+  ts="$(date +%Y%m%d-%H%M%S)" || return 1
   archive="${BACKUP_DIR}/${BACKUP_PREFIX}-${ts}.tar.gz"
-
-  if is_stack_running; then
-    was_running=1
-    warn "检测到容器运行中，先停止服务以保证备份一致性..."
-    stop_stack
+  [ ! -e "$archive" ] && [ ! -L "$archive" ] || { error '同一秒已有备份，未覆盖。'; return 1; }
+  tmp=$(mktemp -- "$BACKUP_DIR/.dujiao-backup.XXXXXXXX") || return 1
+  for id in "${running[@]}"; do
+    stopped+=("$id")
+    if ! docker stop "$id" >/dev/null; then
+      error '停止容器失败，未打包。'
+      dujiao_restart_ids "${stopped[@]}" || error '部分容器恢复启动失败。'
+      rm -f -- "$tmp"
+      return 1
+    fi
+  done
+  tar -C "$(dirname "$APP_DIR")" -czf "$tmp" "$(basename "$APP_DIR")" &&
+    gzip -t -- "$tmp" && ln -T -- "$tmp" "$archive" || rc=1
+  rm -f -- "$tmp"
+  if ! dujiao_restart_ids "${stopped[@]}"; then
+    if [ "$rc" -eq 0 ]; then error "归档已保留：$archive；部分容器恢复启动失败。"
+    else error '备份失败，且部分容器恢复启动失败。'; fi
+    return 1
   fi
-
-  local rc=0
-  (umask 077; tar -C "$(dirname "$APP_DIR")" -czf "${archive}" "$(basename "$APP_DIR")") || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    rm -f -- "$archive"
-    if [ "$was_running" -eq 1 ]; then start_stack || error '备份失败且服务恢复启动失败'; fi
-    return "$rc"
-  fi
-
-  if [ "${was_running}" -eq 1 ]; then
-    warn "备份完成，正在恢复启动服务..."
-    start_stack || return 1
-  fi
-
+  [ "$rc" -eq 0 ] || { error '备份打包、校验或保存失败。'; return 1; }
   AI_NEW_ARCHIVE="$archive"
   success "备份完成：${archive}"
 }
 
 select_backup() {
-  python3 - "$BACKUP_DIR" <<'PY_SELECT'
-import pathlib,sys
+  python3 - "$BACKUP_DIR" "$DUJIAO_BACKUP_PREFIX" <<'PY_SELECT'
+import pathlib,re,sys
 roots={pathlib.Path('/home'),pathlib.Path(sys.argv[1])}
-files=sorted({p for root in roots if root.is_dir() for p in root.glob('*.tar.gz') if p.is_file() and not p.is_symlink()},key=lambda p:p.stat().st_mtime_ns,reverse=True)
+name=re.compile(re.escape(sys.argv[2])+r'-(?:\d{8}-\d{6}|\d{14})\.tar\.gz')
+files=sorted({p for root in roots if root.is_dir() for p in root.glob('*.tar.gz') if name.fullmatch(p.name) and p.is_file() and not p.is_symlink()},key=lambda p:(p.stat().st_mtime_ns,str(p)),reverse=True)
 if not files: print('未找到备份文件',file=sys.stderr);sys.exit(1)
 for i,p in enumerate(files,1):print(str(i)+'. '+str(p),file=sys.stderr)
 with open('/dev/tty','r+') as tty:
- tty.write('回车恢复最新备份，输入序号选择，0返回：');tty.flush();choice=tty.readline().strip()
+ tty.write('回车恢复最新备份，输入序号选择，0返回：');tty.flush();line=tty.readline()
+if not line:sys.exit(1)
+choice=line.strip()
 if choice=='0':sys.exit(1)
 if not choice:print(files[0])
-elif choice.isdigit() and 1<=int(choice)<=len(files):print(files[int(choice)-1])
+elif re.fullmatch(r'[1-9][0-9]{0,8}',choice) and int(choice)<=len(files):print(files[int(choice)-1])
 else:print('序号无效',file=sys.stderr);sys.exit(1)
 PY_SELECT
 }
 
-restore_dujiao() {
+restore_dujiao() (
   require_root
-  install_docker
-  local archive
+  local archive stage parent before='' rows yn dc
   archive="$(select_backup)" || return 1
-
-  python3 - "$archive" "$APP_NAME" <<'PY_VALIDATE' || return 1
+  warn "即将从备份恢复：${archive}，将替换 ${APP_DIR}。"
+  IFS= read -r -p "确认恢复？请输入 yes：" yn || return 1
+  [ "$yn" = yes ] || { warn '已取消恢复'; return 0; }
+  install_docker || return 1
+  parent=$(dirname -- "$APP_DIR") || return 1
+  mkdir -p -- "$parent" || return 1
+  [ ! -L "$APP_DIR" ] || { error '安装目录是符号链接，未恢复。'; return 1; }
+  stage=$(mktemp -d -- "$parent/.dujiao-restore.XXXXXXXX") || return 1
+  trap 'if [ -n "$stage" ]; then
+    if [ -n "$before" ] && [ -e "$before" ]; then error "原目录仍保留在：$before";
+    else rm -rf -- "$stage"; fi
+  fi' EXIT
+  cp -- "$archive" "$stage/input.tar.gz" || return 1
+  python3 - "$stage/input.tar.gz" "$(basename -- "$APP_DIR")" "$ENV_FILE" "$COMPOSE_SQLITE" "$CONFIG_FILE" <<'PY_VALIDATE' || return 1
 import sys,tarfile,pathlib,gzip
 with gzip.open(sys.argv[1],'rb') as f:
  while f.read(1048576):pass
 with tarfile.open(sys.argv[1],'r:gz') as t:
- members=t.getmembers()
- if not members:raise ValueError('空备份')
- for m in members:
+ seen=set(); files=set()
+ for m in t:
   p=pathlib.PurePosixPath(m.name)
-  if p.is_absolute() or '..' in p.parts or not p.parts or p.parts[0]!=sys.argv[2] or not (m.isdir() or m.isfile()):raise ValueError('备份路径或类型不安全')
+  if p.is_absolute() or '..' in p.parts or not p.parts or p.parts[0]!=sys.argv[2] or p in seen or not (m.isdir() or m.isfile()):raise ValueError('备份路径、重复条目或类型不安全')
+  seen.add(p)
+  if m.isfile():files.add(p)
+ if not {pathlib.PurePosixPath(sys.argv[2],f) for f in sys.argv[3:]} <= files:raise ValueError('备份缺少应用配置文件')
 PY_VALIDATE
-  warn "即将从备份恢复：${archive}"
-  warn "当前目录会移动为 ${APP_DIR}.before_restore_时间戳"
-  read -r -p "确认恢复？[y/N]: " yn
-  case "${yn:-N}" in
-    y|Y) ;;
-    *) warn "已取消恢复"; return 0 ;;
-  esac
-
-  stop_stack
-
-  mkdir -p "/home/docker"
-  local ts old_dir
-  ts="$(date +%Y%m%d%H%M%S)"
-  old_dir="${APP_DIR}.before_restore_${ts}"
-  if [ -e "${APP_DIR}" ]; then
-    mv "${APP_DIR}" "${old_dir}"
-  fi
-
-  if tar -C "/home/docker" -xzf "${archive}"; then
-    if [ ! -d "${APP_DIR}" ]; then
-      error "备份结构不正确：解压后未找到 ${APP_DIR}"
-      rm -rf "${APP_DIR}"
-      [ -d "${old_dir}" ] && mv "${old_dir}" "${APP_DIR}"
+  tar -C "$stage" --numeric-owner -xzf "$stage/input.tar.gz" || return 1
+  local candidate="$stage/$(basename -- "$APP_DIR")"
+  chmod 600 -- "$candidate/$ENV_FILE" || return 1
+  dc=$(compose_cmd) || return 1
+  (APP_DIR="$candidate"; dujiao_apply '' '' restore-check) || return 1
+  if [ -e "$APP_DIR" ]; then
+    rows=$(dujiao_running_ids) || { error '无法确认原服务状态，未替换目录。'; return 1; }
+    stop_stack || { error '原服务未能停止，未替换目录。'; return 1; }
+    before="$stage/original"
+    if ! mv -T -- "$APP_DIR" "$before"; then
+      if [ -n "$rows" ]; then (cd "$APP_DIR" && ${dc} --env-file "$ENV_FILE" -f "$COMPOSE_SQLITE" up -d --pull never) || error '原服务恢复启动失败。'; fi
       return 1
     fi
-    start_stack
-    success "恢复完成，已启动服务"
-    [ -d "${old_dir}" ] && warn "旧目录保留在：${old_dir}"
-  else
-    error "解压失败，正在回滚..."
-    rm -rf "${APP_DIR}"
-    [ -d "${old_dir}" ] && mv "${old_dir}" "${APP_DIR}"
-    return 1
   fi
-}
+  local swapped=0
+  if mv -T -- "$candidate" "$APP_DIR"; then swapped=1; fi
+  if [ "$swapped" -eq 1 ] && dujiao_apply '' '' restore; then
+    before=''
+    success "恢复完成，已启动服务"
+    return 0
+  fi
+  error '恢复未完成，正在回滚。'
+  local rc=0
+  if [ "$swapped" -eq 1 ]; then stop_stack && mv -T -- "$APP_DIR" "$stage/failed" || rc=1; fi
+  if [ "$rc" -eq 0 ] && [ -n "$before" ]; then
+    if mv -T -- "$before" "$APP_DIR"; then
+      if [ -n "$rows" ]; then (cd "$APP_DIR" && ${dc} --env-file "$ENV_FILE" -f "$COMPOSE_SQLITE" up -d --pull never) || rc=1; fi
+    else rc=1; fi
+  fi
+  if [ "$rc" -ne 0 ]; then error "回滚未完整完成，恢复材料保留在：$stage"; stage=''; fi
+  return 1
+)
 
 uninstall_dujiao() {
   require_root
   warn "此操作将停止并删除 Dujiao-Next 容器与安装目录：${APP_DIR}"
   warn "不会删除 /home 下已有备份文件。"
-  read -r -p "确认卸载？请输入 yes：" confirm
+  IFS= read -r -p "确认卸载？请输入 yes：" confirm || return 1
   if [ "${confirm}" != "yes" ]; then
     warn "已取消卸载"
     return 0
   fi
-  stop_stack
-  docker rm -f dujiao-next dujiaonext-redis >/dev/null 2>&1 || true
-  rm -rf "${APP_DIR}"
+  [ -f "${APP_DIR}/${COMPOSE_SQLITE}" ] && [ ! -L "$APP_DIR" ] || { error '未找到受管 Compose 配置，未删除目录。'; return 1; }
+  stop_stack || { error '停止容器失败，未删除数据。'; return 1; }
+  rm -rf -- "${APP_DIR}" || return 1
   success "卸载完成"
 }
 
@@ -1487,17 +1518,17 @@ main_menu() {
     echo '0. 退出'
     read -r -p '请输入选项并回车：' choice || return 0
     case "$choice" in
-      1) install_dujiao "$CUSTOM_IMAGE_REPO" '镜像' || error '安装失败'; pause ;;
-      2) update_dujiao "$CUSTOM_IMAGE_REPO" || error '更新失败'; pause ;;
+      1) air_locked install_dujiao "$CUSTOM_IMAGE_REPO" '镜像' || error '安装失败'; pause ;;
+      2) air_locked update_dujiao "$CUSTOM_IMAGE_REPO" || error '更新失败'; pause ;;
       3) docker_login || error '登录失败'; pause ;;
       4) push_custom_image || error '推送失败'; pause ;;
       5) air_remote_menu ssh ;;
       6) air_remote_menu s3 ;;
-      7) ( exec 9>"$LOCK_FILE"; flock -n 9 || { error '已有备份或清理任务正在执行'; exit 1; }; ai_local_backup ) || error '备份失败'; pause ;;
-      8) restore_dujiao || warn '恢复取消或失败'; pause ;;
-      9) uninstall_dujiao || error '卸载失败'; pause ;;
-      11) install_dujiao "$OFFICIAL_IMAGE_REPO" '官方' || error '安装失败'; pause ;;
-      12) update_dujiao "$OFFICIAL_IMAGE_REPO" || error '更新失败'; pause ;;
+      7) air_locked ai_local_backup || error '备份失败'; pause ;;
+      8) air_locked restore_dujiao || warn '恢复取消或失败'; pause ;;
+      9) air_locked uninstall_dujiao || error '卸载失败'; pause ;;
+      11) air_locked install_dujiao "$OFFICIAL_IMAGE_REPO" '官方' || error '安装失败'; pause ;;
+      12) air_locked update_dujiao "$OFFICIAL_IMAGE_REPO" || error '更新失败'; pause ;;
       0) return 0 ;;
       *) error '无效选项'; pause ;;
     esac
