@@ -629,9 +629,37 @@ valid_name=lambda n: bool(re.fullmatch(r'[a-z][a-z0-9_-]{0,47}',n)) and n not in
 def fail(message):
     print(message,file=sys.stderr); raise SystemExit(1)
 def need(*names):
-    import shutil
     for name in names:
-        if not shutil.which(name): fail('缺少依赖：'+name+'；请自行安装，不自动安装。')
+        if not shutil.which(name): fail('缺少依赖：'+name+'；请先通过添加任务入口补齐依赖，或手动安装。')
+
+def ensure_local_deps(*names):
+    missing=[name for name in names if not shutil.which(name)]
+    if not missing: return
+    openssh=('ssh','ssh-keygen','ssh-keyscan')
+    managers=(
+        ('apt-get',['apt-get','install','-y','--no-install-recommends'],'cron','openssh-client'),
+        ('dnf',['dnf','install','-y'],'cronie','openssh-clients'),
+        ('yum',['yum','install','-y'],'cronie','openssh-clients'),
+        ('apk',['apk','add'],'cronie','openssh-client-default'),
+    )
+    for manager,command,cron,ssh in managers:
+        if not shutil.which(manager): continue
+        packages={'flock':'util-linux','crontab':cron,**dict.fromkeys(openssh,ssh),
+                  'rsync':'rsync','rclone':'rclone','sshpass':'sshpass'}
+        selected=list(dict.fromkeys(packages[name] for name in missing))
+        print('自动安装本机缺少的依赖：'+', '.join(selected),flush=True)
+        env={**os.environ,'DEBIAN_FRONTEND':'noninteractive'}
+        try:
+            if manager=='apt-get':
+                subprocess.run(['apt-get','update'],stdin=subprocess.DEVNULL,env=env,check=True)
+            subprocess.run(command+selected,stdin=subprocess.DEVNULL,env=env,check=True)
+        except (OSError,subprocess.CalledProcessError):
+            fail('本机依赖安装失败：'+', '.join(selected)+'；请检查软件源，未注册任务。')
+        remaining=[name for name in missing if not shutil.which(name)]
+        if remaining:
+            fail('安装后仍找不到本机命令：'+', '.join(remaining)+'；未注册任务。')
+        return
+    fail('未找到支持的包管理器；请手动安装本机依赖：'+', '.join(missing)+'；未注册任务。')
 def ask(prompt,secret=False,default=None):
     try:
         if os.isatty(3):
@@ -1132,8 +1160,10 @@ def ensure_remote_rsync(c):
 def add(mode,connection='ssh'):
     if mode not in ('rsync','s3') or connection not in ('https','ssh'): fail('任务类型或连接方式无效。')
     direct=mode=='s3' and connection=='https'
-    fd=acquire(); need('flock','crontab', 'rsync' if mode=='rsync' else 'rclone')
-    if not direct: need('ssh')
+    if not root.is_dir(): fail('应用目录不存在，请先安装。')
+    ensure_local_deps('flock','crontab','rsync' if mode=='rsync' else 'rclone',
+                      *(() if direct else ('ssh','ssh-keygen','ssh-keyscan')))
+    fd=acquire()
     allocation_fd=os.open('/run/lock/object-replication-allocation.lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
     fcntl.flock(allocation_fd,fcntl.LOCK_EX)
     if not root.is_dir(): fail('应用目录不存在，请先安装。')
@@ -1152,7 +1182,7 @@ def add(mode,connection='ssh'):
         if auth=='1':
             c['auth']='key'; c['key']=ask('本机私钥绝对路径（600，应用目录外）：')
         elif auth=='2':
-            need('sshpass')
+            ensure_local_deps('sshpass')
             c['auth']='password'; c['ssh_password']=ask('SSH 密码（隐藏输入）：',True)
             print('密码认证需在本机保存密码（权限600）；任务目录不会传送。' if mode=='rsync' else '密码认证需在本机任务配置中保存密码（权限600）；任务目录不会通过 rsync 传送。')
         else: fail('认证选项无效。')
@@ -1185,7 +1215,7 @@ def add(mode,connection='ssh'):
         verify_ssh(c)
     if mode == 'rsync':
         if not yes('确认检查远端依赖，缺少rsync时允许自动安装（不修改存储服务）'):
-            print('已取消，未安装依赖或注册任务。'); return
+            print('已取消，未检查或安装远端依赖，未注册任务。'); return
         ensure_remote_rsync(c)
     if not yes(('确认远端删除范围、权限及在线覆盖风险' if mode=='rsync' else '确认远端删除范围与权限')+'，注册每'+interval_label(c)+'任务'): print('已取消'); return
     os.mkdir(p,0o700)
