@@ -923,11 +923,7 @@ show_menu() {
     echo "12. 官方更新"
     echo "13. 备份（自制/官方通用）"
     echo "14. 恢复备份（保留当前镜像来源）"
-    if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
-        echo $'\033[33m15. 定时本机备份\033[0m'
-    else
-        echo "15. 定时本机备份"
-    fi
+    br_local_schedule menu-label
     echo "------------------------------------------------"
     echo "0) 返回上一级"
     echo "------------------------------------------------"
@@ -1749,6 +1745,15 @@ try:
     for parent in (pathlib.Path(backup), pathlib.Path(backup)/'config', base.parent, base):
         check(parent, directory=True)
     config = read(settings)
+    if action == 'menu-label':
+        if config is not None: validate(config)
+        status, color = ('已有', 32) if config is not None else ('暂无', 31)
+        label = '15. 定时本机备份'
+        if sys.stdout.isatty() and os.getenv('TERM','dumb') != 'dumb':
+            print(f'\033[33m{label}\033[0m（\033[{color}m{status}\033[0m）')
+        else:
+            print(f'{label}（{status}）')
+        sys.exit(0)
     if action == 'summary':
         if config is not None: validate(config)
         colored = sys.stdout.isatty() and os.getenv('TERM','dumb') != 'dumb'
@@ -1819,6 +1824,9 @@ try:
 except (EOFError, KeyboardInterrupt):
     print('已取消，未修改定时配置。')
 except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as e:
+    if action == 'menu-label':
+        print('15. 定时本机备份（配置异常）')
+        sys.exit(0)
     print(f'本机定时备份操作未完成：{e}', file=sys.stderr)
     sys.exit(1)
 PY_LOCAL_SCHEDULE
