@@ -612,7 +612,7 @@ update() {
 # 自包含任务管理器；配置为 JSON，绝不 source/eval 凭证。
 replication() {
     python3 - "$APP_DIR" "$(readlink -f "${BASH_SOURCE[0]}")" "$NAME" "$@" <<'PY'
-import os, sys, json, re, stat, subprocess, pathlib, tempfile, fcntl, shlex, getpass, time, socket, signal
+import os, sys, json, re, stat, subprocess, pathlib, tempfile, fcntl, shlex, getpass, time, socket, signal, shutil
 from urllib.parse import urlsplit, unquote
 import ipaddress, datetime
 # 终端 locale 或 PYTHONIOENCODING 可能为 latin-1；中文交互统一 UTF-8，不改系统环境。
