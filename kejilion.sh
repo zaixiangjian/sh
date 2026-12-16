@@ -1989,6 +1989,95 @@ set_timedate() {
 }
 
 
+# 手动校时，不改变时区或覆盖已有 NTP 配置。开始
+manual_clock_sync() {
+  local backend answer previous current attempt marker=/run/systemd/timesync/synchronized
+  _linux_require_root || return 1
+  if command -v chronyc >/dev/null 2>&1 && timeout 5 chronyc tracking >/dev/null 2>&1; then
+    backend=chrony
+  elif command -v timedatectl >/dev/null 2>&1 && command systemctl is-active --quiet systemd-timesyncd.service; then
+    backend=systemd-timesyncd
+  else
+    echo "未检测到正在运行且可用的 Chrony 或 systemd-timesyncd；未修改时间或 NTP 配置。"
+    return 1
+  fi
+  echo "当前 UTC：$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+  echo "使用 $backend 校时。系统时间可能跳变，影响正在运行的任务。"
+  IFS= read -r -p '请输入小写 yes 继续，其他输入取消：' answer && [ "$answer" = yes ] || {
+    echo "已取消校时。"; return 0;
+  }
+  if [ "$backend" = chrony ]; then
+    if ! timeout 15 chronyc waitsync 3 0 0 3 >/dev/null; then
+      echo "Chrony 尚未与时间源同步，请检查 chronyc sources -v；未执行强制校时。"
+      return 1
+    fi
+    if ! timeout 10 chronyc makestep || ! timeout 15 chronyc waitsync 4 0.05 0 3; then
+      echo "未验证 Chrony 校时成功，请检查 chronyc tracking。"; return 1
+    fi
+  else
+    previous=$(stat -c '%y' "$marker" 2>/dev/null) || previous=''
+    if ! command systemctl restart systemd-timesyncd.service; then
+      echo "无法启动新一轮时间同步。"; return 1
+    fi
+    for ((attempt=0; attempt<20; attempt++)); do
+      current=$(stat -c '%y' "$marker" 2>/dev/null) || current=''
+      if [[ -n "$current" && "$current" != "$previous" ]] &&
+          [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ]; then
+        break
+      fi
+      sleep 1
+    done
+    if (( attempt == 20 )); then
+      echo "未确认收到新的时间同步，请检查 timedatectl timesync-status。"; return 1
+    fi
+  fi
+  echo "已验证时间同步。当前 UTC：$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+}
+# 手动校时，不改变时区或覆盖已有 NTP 配置。结束
+
+install_chrony_for_clock_sync() {
+  local unit units answer chrony_unit=''
+  _linux_require_root || return 1
+  if [ ! -d /run/systemd/system ] || ! command -v apt-get >/dev/null 2>&1; then
+    echo "此入口仅支持使用 systemd 和 APT 的 Debian/Ubuntu 主机。"
+    return 1
+  fi
+  units=$(command systemctl list-unit-files --type=service --no-legend --no-pager) || {
+    echo "无法检查现有时间服务，未安装。"; return 1;
+  }
+  while read -r unit _; do
+    case "$unit" in
+      chrony.service) chrony_unit=$unit ;;
+      chronyd.service) chrony_unit=${chrony_unit:-$unit} ;;
+      systemd-timesyncd.service|ntp.service|ntpd.service|ntpsec.service|openntpd.service)
+        echo "已存在 $unit；为避免替换现有时间服务，未安装 Chrony。"; return 1 ;;
+    esac
+  done <<< "$units"
+  if [ -n "$chrony_unit" ] && command -v chronyc >/dev/null 2>&1 &&
+      command systemctl is-active --quiet "$chrony_unit"; then
+    echo "Chrony 已安装并运行，请选择 999 校时。"
+    return 0
+  fi
+  echo "将安装或启动 Chrony 时间同步服务，不更改时区。服务启动后可能修正系统时间。"
+  IFS= read -r -p '请输入小写 yes 继续，其他输入取消：' answer && [ "$answer" = yes ] || {
+    echo "已取消。"; return 0;
+  }
+  if [ -z "$chrony_unit" ] || ! command -v chronyc >/dev/null 2>&1; then
+    wait_for_lock 300 || return 1
+    if ! apt-get -o DPkg::Lock::Timeout=300 -o APT::Update::Error-Mode=any update ||
+        ! DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 --no-remove install -y chrony; then
+      echo "Chrony 安装失败，请查看上面的 APT/dpkg 错误。"; return 1
+    fi
+    chrony_unit=${chrony_unit:-chrony.service}
+  fi
+  if ! command -v chronyc >/dev/null 2>&1 ||
+      ! command systemctl enable --now "$chrony_unit" ||
+      ! command systemctl is-active --quiet "$chrony_unit"; then
+    echo "未验证 Chrony 已启动，请检查 $chrony_unit。"; return 1
+  fi
+  echo "Chrony 已启动。请等待连接时间源，再选择 999 校时。"
+}
+
 wait_for_lock() {
   local timeout="${1:-300}" start=$SECONDS
   local locks=(/var/lib/dpkg/lock-frontend /var/lib/dpkg/lock
@@ -12094,10 +12183,11 @@ EOF
 				echo "23. 加拿大时间               24. 墨西哥时间"
 				echo "25. 巴西时间                 26. 阿根廷时间"
 				echo "------------------------"
+				echo "888. 安装 Chrony"
+				echo "999. 手动校时（不改变时区）"
 				echo "0. 返回上一级选单"
 				echo "------------------------"
-				read -e -p "请输入你的选择: " sub_choice
-
+				read -e -p "请输入你的选择: " sub_choice || break
 
 				case $sub_choice in
 					1) set_timedate Asia/Shanghai ;;
@@ -12121,6 +12211,8 @@ EOF
 					24) set_timedate America/Mexico_City ;;
 					25) set_timedate America/Sao_Paulo ;;
 					26) set_timedate America/Argentina/Buenos_Aires ;;
+					888) install_chrony_for_clock_sync; break_end ;;
+					999) manual_clock_sync; break_end ;;
 					0) break ;; # 跳出循环，退出菜单
 					*) break ;; # 跳出循环，退出菜单
 				esac
