@@ -14,7 +14,7 @@ BACKUP_DIR="/home/web"
 RESTORE_DIRS=("/home" "/root" "$BACKUP_DIR")
 BACKUP_KEEP=3
 ADMIN_ADDR="127.0.0.1:2020"
-HTTPS_PORT=8443
+HTTPS_PORT=2096
 GOPROXY_URL="https://goproxy.cn,direct"
 YELLOW=$'\033[33m'; RED=$'\033[31m'; GREEN=$'\033[32m'; RESET=$'\033[0m'
 
