@@ -1182,28 +1182,116 @@ install_ldnmp() {
 }
 
 
+ldnmp_cert_runner_valid() {
+  local shebang
+  [ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] || return 1
+  IFS= read -r shebang < "$1" || return 1
+  case "$shebang" in
+    '#!/bin/bash'|'#!/usr/bin/bash'|'#!/usr/bin/env bash') ;;
+    *) return 1 ;;
+  esac
+  BASH_ENV= bash -n -- "$1"
+}
+
+ldnmp_cert_renewal_cron() {
+  local runner="$1" old new
+  local job="0 0 * * * $runner"
+  if ! old=$(LC_ALL=C crontab -l 2>&1); then
+    case "$old" in
+      'no crontab for root'|'crontab: no crontab for root') old= ;;
+      *) return 1 ;;
+    esac
+  fi
+
+  # 只匹配直接执行新旧续签脚本的任务，不删除引用路径的其他命令。
+  new=$(printf '%s' "$old" | awk -v path="$runner" -v job="$job" '
+    $1 ~ /^@[a-zA-Z]+$/ || ($1 ~ /^[0-9*,\/-]+$/ && $2 ~ /^[0-9*,\/-]+$/ &&
+      $3 ~ /^[0-9*,\/-]+$/ && $4 ~ /^[[:alnum:]*/,\-]+$/ && $5 ~ /^[[:alnum:]*/,\-]+$/) {
+      n=($1 ~ /^@/ ? 2 : 6)
+      if ($n ~ /^(bash|\/bin\/bash|\/usr\/bin\/bash)$/) n++
+      if (($n == path || $n == "~/auto_cert_renewal.sh" || $n == "/root/auto_cert_renewal.sh") && (NF == n || $(n+1) ~ /^#/)) {
+        if (!seen++) print job
+        next
+      }
+    }
+    { print }
+    END { if (!seen) print job }
+  ') || return 1
+  [ "$new" = "$old" ] && return 0
+  printf '%s\n' "$new" | crontab - || return 1
+  [ "$(LC_ALL=C crontab -l)" = "$new" ] || return 1
+  echo "证书续签定时任务已修复（每天 00:00）。"
+}
+
+ldnmp_cert_renewal_sync() (
+  local mode="${1:-check}" dir=/home/web
+  local runner="$dir/auto_cert_renewal.sh" pending="$dir/.auto_cert_renewal.tmp" stage= rc=0
+  if (( EUID != 0 )) || ! command -v flock >/dev/null ||
+     ! command -v crontab >/dev/null || ! command -v certbot >/dev/null; then
+    echo "证书续签检查未完成：需要 root、flock、crontab 和 certbot。" >&2
+    return 1
+  fi
+  if ! { exec 9>/run/kejilion-cert-renewal.lock && flock -w 2 9; }; then
+    echo "证书续签检查未完成：无法取得同步锁。" >&2
+    return 1
+  fi
+  if [ -L "$dir" ] || ! mkdir -p -- "$dir"; then
+    echo "证书续签检查未完成：无法使用 $dir。" >&2
+    return 1
+  fi
+  trap '[ -z "$stage" ] || rm -f -- "$stage"' EXIT
+  if ! rm -f -- "$pending"; then
+    echo "证书续签检查未完成：无法清理下载暂存文件。" >&2
+    return 1
+  fi
+
+  if [ "$mode" = refresh ] || { [ ! -e "$runner" ] && [ ! -L "$runner" ]; }; then
+    # 同一把锁内复用一个暂存名；下次同步也能回收强制退出留下的文件。
+    if (umask 077; set -o noclobber; : > "$pending") &&
+       stage="$pending" &&
+       curl -fsSL --connect-timeout 4 --max-time 10 -o "$stage" \
+         "${gh_proxy:-}https://raw.githubusercontent.com/zaixiangjian/sh/main/auto_cert_renewal.sh" &&
+       ldnmp_cert_runner_valid "$stage" 2>/dev/null && chown 0:0 -- "$stage" && chmod 0700 -- "$stage" &&
+       mv -fT -- "$stage" "$runner"; then
+      stage=
+      echo "证书续签脚本已同步：$runner"
+    else
+      echo "证书续签脚本同步失败，未覆盖本地文件。" >&2
+      rc=1
+    fi
+  fi
+
+  if ! ldnmp_cert_runner_valid "$runner" 2>/dev/null; then
+    echo "新路径没有可用的续签脚本，保留现有定时任务。" >&2
+    return 1
+  fi
+  if [ "$(stat -c '%u:%g:%a' -- "$runner")" != 0:0:700 ]; then
+    if ! { chown 0:0 -- "$runner" && chmod 0700 -- "$runner"; }; then
+      echo "证书续签脚本权限修复失败，保留现有定时任务。" >&2
+      return 1
+    fi
+  fi
+  if ! ldnmp_cert_renewal_cron "$runner"; then
+    echo "证书续签定时任务修复未确认，请检查 root 的 crontab。" >&2
+    return 1
+  fi
+  return "$rc"
+)
+
+ldnmp_cert_renewal_on_entry() {
+  local mounts
+  [ -f /home/web/docker-compose.yml ] || return 0
+  mounts=$(docker container inspect nginx --format '{{range .Mounts}}{{if eq .Destination "/etc/nginx/certs"}}{{println .Source}}{{end}}{{end}}' 2>/dev/null) || return 0
+  [ "$mounts" = /home/web/certs ] || return 0
+  ldnmp_cert_renewal_sync check
+}
+
 install_certbot() {
-
 	install certbot
-
-	cd ~
-
-	# 下载并使脚本可执行
-	curl -sS -O ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/sh/main/auto_cert_renewal.sh
-	chmod +x auto_cert_renewal.sh
-
-	# 设置定时任务字符串
-	check_crontab_installed
-	cron_job="0 0 * * * ~/auto_cert_renewal.sh"
-
-	# 检查是否存在相同的定时任务
-	existing_cron=$(crontab -l 2>/dev/null | grep -F "$cron_job")
-
-	# 如果不存在，则添加定时任务
-	if [ -z "$existing_cron" ]; then
-		(crontab -l 2>/dev/null; echo "$cron_job") | crontab -
-		echo "续签任务已添加"
+	if ! command -v crontab >/dev/null 2>&1; then
+		check_crontab_installed
 	fi
+	ldnmp_cert_renewal_sync refresh || :
 }
 
 
@@ -4458,11 +4546,18 @@ linux_Oracle() {
 
 
 linux_ldnmp() {
-
+  local renewal_notice=
+  if [ "${1:-}" = check-renewal ]; then
+    renewal_notice=$(ldnmp_cert_renewal_on_entry 2>&1) || :
+  fi
   while true; do
 	clear
 	# send_stats "LDNMP建站"
 	echo -e "${gl_huang}▶ LDNMP建站"
+	if [ -n "$renewal_notice" ]; then
+		printf '%s\n' "$renewal_notice"
+		renewal_notice=
+	fi
 	echo -e "${gl_huang}------------------------"
 	ldnmp_site_count="$(find /home/web/conf.d -maxdepth 1 -type f -name '*.conf' ! -name 'default.conf' 2>/dev/null | wc -l | tr -d ' ')"
 	ldnmp_db_count="0"
@@ -5268,7 +5363,7 @@ linux_ldnmp() {
 
 	  backup_filename="web_$(date +"%Y%m%d%H%M%S").tar.gz"
 	  echo -e "${gl_huang}正在备份 $backup_filename ...${gl_bai}"
-	  cd /home/ && tar czvf "$backup_filename" web
+	  cd /home/ && tar --exclude='web/auto_cert_renewal.sh' --exclude='web/.auto_cert_renewal.*' -czvf "$backup_filename" web
 
 	  while true; do
 		clear
@@ -5407,7 +5502,7 @@ linux_ldnmp() {
 	  if [ "$restore_mode" == "2" ]; then
 		  echo "仅解压到 /home/，同名文件会被覆盖；不会停止容器或安装环境。"
 		  echo -e "${gl_huang}正在解压 $filename ...${gl_bai}"
-		  if (cd /home/ && tar -xzf "$filename"); then
+		  if (cd /home/ && tar --exclude='web/auto_cert_renewal.sh' --exclude='web/.auto_cert_renewal.*' -xzf "$filename"); then
 			  echo "解压完成，未安装或启动LDNMP环境。"
 		  else
 			  echo "解压失败，请检查备份文件及上方错误。"
@@ -5417,12 +5512,17 @@ linux_ldnmp() {
 	  fi
 
 	  if [ -n "$filename" ]; then
-		  cd /home/web/ > /dev/null 2>&1
-		  docker compose down > /dev/null 2>&1
-		  rm -rf /home/web > /dev/null 2>&1
-
+		  if [ -L /home/web ]; then
+			  echo "还原失败：/home/web 不能是符号链接。"
+			  break
+		  fi
+		  if [ -d /home/web ]; then
+			  (cd /home/web && docker compose down) > /dev/null 2>&1
+			  # 保留续签脚本原文件，不生成备份副本。
+			  find /home/web -mindepth 1 -maxdepth 1 ! -name auto_cert_renewal.sh ! -name .auto_cert_renewal.tmp -exec rm -rf -- {} + || { echo "清理网站目录失败。"; break; }
+		  fi
 		  echo -e "${gl_huang}正在解压 $filename ...${gl_bai}"
-		  cd /home/ && tar -xzf "$filename"
+		  cd /home/ && tar --exclude='web/auto_cert_renewal.sh' --exclude='web/.auto_cert_renewal.*' -xzf "$filename" || { echo "还原失败，请检查上方错误。"; break; }
 
 		  check_port
 		  install_dependency
@@ -5746,6 +5846,7 @@ linux_ldnmp() {
 		  read -e -p "请输入你的选择: " sub_choice
 		  case $sub_choice in
 			  1)
+			  ldnmp_cert_renewal_sync refresh || :
 			  if nginx_upgrade; then
 				send_stats "更新$ldnmp_pods"
 				echo "更新${ldnmp_pods}完成"
@@ -13614,7 +13715,7 @@ case $choice in
 	;;
   8) linux_test ;;
   9) linux_Oracle ;;
-  10) linux_ldnmp ;;
+  10) linux_ldnmp check-renewal ;;
   11) linux_panel ;;
   12) linux_work ;;
   13) linux_Settings ;;
