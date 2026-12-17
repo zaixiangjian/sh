@@ -856,6 +856,8 @@ check_installed() {
 # 返回：0=一致，1=不同，2=无法确认，3=非官方 main。
 verify_official_main() {
     local version_text="$1" install_dir method branch remote local_sha remote_output remote_sha
+    local curl_limit=4 git_limit=3
+    if [ "${2:-}" = menu ]; then curl_limit=2; git_limit=1; fi
     HERMES_MAIN_STATUS="无法确认是否最新"
     HERMES_LOCAL_SHA=""
     HERMES_REMOTE_SHA=""
@@ -883,12 +885,12 @@ verify_official_main() {
     # API 仅返回 SHA，比 Git 协议查询更轻；失败再短时尝试 Git。
     remote_sha=""
     if command -v curl >/dev/null 2>&1; then
-        remote_sha=$(curl -fsSL --connect-timeout 2 --max-time 4 \
+        remote_sha=$(curl -fsSL --connect-timeout 2 --max-time "$curl_limit" \
             -H 'Accept: application/vnd.github.sha' -H 'Cache-Control: no-cache' \
             https://api.github.com/repos/NousResearch/hermes-agent/commits/main 2>/dev/null) || remote_sha=""
     fi
     if [[ ! "$remote_sha" =~ ^[0-9a-f]{40}$ ]]; then
-        remote_output=$(GIT_TERMINAL_PROMPT=0 timeout 3 git -c credential.helper= ls-remote --exit-code https://github.com/NousResearch/hermes-agent.git refs/heads/main 2>/dev/null) || {
+        remote_output=$(GIT_TERMINAL_PROMPT=0 timeout -k 1 "$git_limit" git -c credential.helper= ls-remote --exit-code https://github.com/NousResearch/hermes-agent.git refs/heads/main 2>/dev/null) || {
             HERMES_MAIN_STATUS="无法确认是否最新（查询失败；更新请运行 hermes update）"
             return 2
         }
@@ -911,10 +913,12 @@ verify_official_main() {
 # 使用执行中的 Hermes 运行时及官方通道解析器，只读核对更新目标。
 verify_update_channel() {
     local version_text="$1" result channel local_sha target_sha state
+    local mode="${2:-}" limit=15
+    if [ "$mode" = menu ]; then limit=3; fi
     HERMES_LOCAL_SHA=""; HERMES_REMOTE_SHA=""
-    HERMES_MAIN_STATUS="无法检测当前更新通道"
-    result="$(timeout 15 python3 - <<'PY_CHANNEL' 2>/dev/null
-import json, subprocess
+    HERMES_MAIN_STATUS="无法核对更新目标（查询超时或失败）"
+    result="$(GIT_TERMINAL_PROMPT=0 timeout -k 1 "$limit" python3 - "$mode" <<'PY_CHANNEL' 2>/dev/null
+import json, subprocess, sys
 cmd=json.loads(subprocess.check_output(['hermes','--print-runtime-command'],text=True,timeout=2))
 old="runpy.run_module('hermes_cli.main', run_name='__main__', alter_sys=True)"
 if not isinstance(cmd,list) or len(cmd)<3 or cmd[-2]!='-c' or old not in cmd[-1]:
@@ -960,16 +964,17 @@ else:
         target=SimpleNamespace(commit=head if ahead else sha,ahead=ahead)
     if not target.commit:
         raise ValueError('unsupported branch delivery')
-    state='ahead' if target.ahead else ('equal' if head==target.commit else 'different')
+    state=('unverified' if menu_probe and target.ahead and not getattr(target,'ahead_proven',True)
+           else 'ahead' if target.ahead else 'equal' if head==target.commit else 'different')
     print(channel+'|'+head+'|'+target.commit+'|'+state)
 '''
-cmd[-1]=cmd[-1].replace(old,code)
+cmd[-1]=cmd[-1].replace(old,'menu_probe='+str(sys.argv[1]=='menu')+'\n'+code)
 subprocess.run(cmd,check=True,timeout=12)
 PY_CHANNEL
     )" || return 2
     IFS='|' read -r channel local_sha target_sha state <<< "$result"
     if [ "$channel" = main ] && [ "$state" = main ]; then
-        verify_official_main "$version_text"
+        verify_official_main "$version_text" "$mode"
         return $?
     fi
     [[ "$local_sha" =~ ^[0-9a-f]{40}$ ]] && [[ "$target_sha" =~ ^[0-9a-f]{40}$ ]] || return 2
@@ -977,6 +982,7 @@ PY_CHANNEL
     case "$state" in
         equal) HERMES_MAIN_STATUS="已是最新（已核对 ${channel} 更新目标）"; return 0 ;;
         ahead) HERMES_MAIN_STATUS="已是最新（本地代码领先 ${channel} 发布版，等待下一次发布）"; return 0 ;;
+        unverified) HERMES_REMOTE_SHA=""; HERMES_MAIN_STATUS="无法确认本地与 ${channel} 发布版的提交关系"; return 2 ;;
         different) HERMES_MAIN_STATUS="${channel} 通道有更新（使用菜单 7 或 hermes update）"; return 1 ;;
         *) return 2 ;;
     esac
@@ -984,9 +990,10 @@ PY_CHANNEL
 
 # 仅显示官方稳定发布版本号；不使用 PyPI 或本地缓存代替官方查询。
 get_official_release_version() {
-    local release url
+    local release url api_limit=4 fallback_limit=5
+    if [ "${1:-}" = menu ]; then api_limit=2; fallback_limit=2; fi
     command -v curl >/dev/null 2>&1 || return 1
-    release="$(curl -fsSL --connect-timeout 2 --max-time 4 \
+    release="$(curl -fsSL --connect-timeout 2 --max-time "$api_limit" \
         -H 'Accept: application/vnd.github+json' -H 'Cache-Control: no-cache' \
         https://api.github.com/repos/NousResearch/hermes-agent/releases/latest 2>/dev/null |
         python3 -c 'import json,re,sys
@@ -1001,7 +1008,7 @@ except (ValueError, TypeError, AttributeError):
     if [[ "$release" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         printf '%s\n' "$release"; return 0
     fi
-    url="$(curl -fsSL --connect-timeout 2 --max-time 5 -o /dev/null -w '%{url_effective}' \
+    url="$(curl -fsSL --connect-timeout 2 --max-time "$fallback_limit" -o /dev/null -w '%{url_effective}' \
         https://github.com/NousResearch/hermes-agent/releases/latest 2>/dev/null)" || return 1
     if [[ "$url" =~ ^https://github\.com/NousResearch/hermes-agent/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
         printf '%s\n' "${BASH_REMATCH[1]}"
@@ -1010,9 +1017,10 @@ except (ValueError, TypeError, AttributeError):
     fi
 }
 
-# 版本行用于展示；是否最新必须实时核对官方 main。
+# 本地版本与当前更新通道分开显示；远端状态仅使用本次查询。
 get_version() {
     if ! check_installed; then
+        printf '%b未安装%b\n' "$RED" "$NC"
         return
     fi
 
@@ -1021,7 +1029,7 @@ get_version() {
     if command -v timeout >/dev/null 2>&1; then
         # 使用官方运行时输出本地版本信息，关闭其缓存/联网更新检查。
         # 旧版不支持运行时查询时，短时回退到 --version。
-        hv="$(timeout 3 python3 - <<'PY_VERSION' 2>/dev/null
+        hv="$(timeout -k 1 2 python3 - <<'PY_VERSION' 2>/dev/null
 import json, subprocess
 cmd = json.loads(subprocess.check_output(['hermes', '--print-runtime-command'], text=True, timeout=2))
 if not isinstance(cmd, list) or len(cmd) < 3 or cmd[-2] != '-c':
@@ -1033,20 +1041,22 @@ cmd[-1] = cmd[-1].replace(old, 'from hermes_cli._startup_fast import print_fast_
 subprocess.run(cmd, check=True, timeout=2)
 PY_VERSION
         )" || hv=""
-        [ -n "$hv" ] || hv="$(timeout 3 hermes --version 2>/dev/null || true)"
+        [ -n "$hv" ] || hv="$(timeout -k 1 1 hermes --version 2>/dev/null || true)"
     else
-        hv="$(hermes --version 2>/dev/null || true)"
+        hv=""
     fi
 
     first_line="$(echo "$hv" | sed -n '1p')"
     if [ -n "$first_line" ]; then
-        local verify_rc display_version official_version local_base
-        verify_update_channel "$hv"
+        local verify_rc display_version official_version local_base release_fd install_dir
+        exec {release_fd}< <(get_official_release_version menu)
+        verify_update_channel "$hv" menu
         verify_rc=$?
         # 仅保留版本及提交数，不展示日期、分支或本地/远端 SHA。
         display_version="$(printf '%s\n' "$first_line" | sed -E 's/^Hermes Agent //; s/[[:space:]]*\(.*//; s/[[:space:]]*·.*//; s/\+([0-9]+)\.g[0-9a-f]+(\.dirty)?/\+\1个 Git 提交/')"
         # 上方仅比较稳定发布版本号；与下面的 main 提交核对独立。
-        official_version="$(get_official_release_version)"
+        IFS= read -r official_version <&"$release_fd" || official_version=""
+        exec {release_fd}<&-
         local_base="$(extract_semver "$display_version")"
         if [ -z "$official_version" ] || [ -z "$local_base" ]; then
             printf '%s %b无法检测%b\n' "$display_version" "$YELLOW" "$NC"
@@ -1058,10 +1068,17 @@ PY_VERSION
             printf '%s 官方版本%s %b本地版本较新%b\n' "$display_version" "$official_version" "$YELLOW" "$NC"
         fi
         local display_local display_remote
-        display_local="$(printf '%s\n' "$first_line" | sed -nE 's/.*\.g([0-9a-f]+).*/\1/p')"
-        [ -n "$HERMES_LOCAL_SHA" ] && display_local="$HERMES_LOCAL_SHA"
+        display_local="$HERMES_LOCAL_SHA"
+        if [ -z "$display_local" ]; then
+            install_dir=$(printf '%s\n' "$hv" | sed -n 's/^Install directory: //p' | head -n 1)
+            if [ -n "$install_dir" ] && command -v timeout >/dev/null 2>&1; then
+                display_local=$(timeout -k 1 1 git -C "$install_dir" rev-parse --verify HEAD 2>/dev/null) || display_local=""
+            fi
+            [[ "$display_local" =~ ^[0-9a-f]{40}$ ]] || display_local=""
+        fi
         display_remote="${HERMES_REMOTE_SHA:0:7}"
-        printf '当前版本 : %s\n' "${display_local:0:7}"
+        display_local="${display_local:0:7}"
+        printf '当前版本 : %s\n' "${display_local:-未获取}"
         printf '更新目标 : %s\n' "${display_remote:-未获取}"
         case "$verify_rc" in
             0) printf '%b%s%b\n' "$GREEN" "$HERMES_MAIN_STATUS" "$NC" ;;
@@ -1083,12 +1100,17 @@ PY_VERSION
                 [ -r "$metadata" ] || continue
                 version="$(sed -n 's/^Version: //p' "$metadata" 2>/dev/null | sed -n '1p')"
                 if [ -n "$version" ]; then
-                    printf 'v%s %b无法检测%b\n' "${version#v}" "$YELLOW" "$NC"
-                    return
+                    break
                 fi
             done
         fi
     fi
+    [ -z "$version" ] || version="v${version#v}"
+    printf '%s %b无法检测%b\n' "${version:-未获取}" "$YELLOW" "$NC"
+    printf '当前版本 : 未获取\n更新目标 : 未获取\n'
+    printf '%b无法核对更新目标（本地版本信息未获取）%b\n' "$YELLOW" "$NC"
+    printf '%b使用下方代码只在这一次更新最新提交 main 谨慎使用%b\n' "$YELLOW" "$NC"
+    printf '%s\n' 'hermes update --channel main'
 }
 
 # 提取语义版本号，例如 v0.13.0 / 0.13.0
@@ -2403,7 +2425,7 @@ hermes_messaging_robust() {
 
 # 主菜单UI
 show_menu() {
-    clear
+    if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then clear; fi
     echo -e "${CYAN}=================================================${NC}"
     echo -e "${YELLOW}           Hermes Agent 终端管理工具             ${NC}"
     echo -e "${CYAN}=================================================${NC}"
