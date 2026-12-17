@@ -6130,6 +6130,7 @@ linux_panel() {
     check_docker "63" "rustfs"
     check_docker "64" "seaweedfs"
     check_cmd "65" "caddydns"
+    check_cmd "66" "wg"
     check_docker "67" "owncloud"
     check_docker "68" "m38u8"
     check_docker "69" "it-tools"
@@ -6276,7 +6277,7 @@ linux_panel() {
     echo -e "${gl_kjlan}------------------------"
     echo -e "$(panel_menu_item_green_if_installed 61 "${gl_kjlan}61. ${gl_bai}安装rustdesk远程桌面 ${gl_huang}★${gl_bai}" "61. 安装rustdesk远程桌面 ★")\033[48G$(panel_menu_item_green_if_installed 62 "${gl_kjlan}62. ${gl_bai}安装x-ui" "62. 安装x-ui")"
     echo -e "$(panel_menu_item_green_if_installed 63 "${gl_kjlan}63. ${gl_bai}安装rustfs对象存储推荐 ${gl_huang}★${gl_bai}" "63. 安装rustfs对象存储推荐 ★")\033[48G$(panel_menu_item_green_if_installed 64 "${gl_kjlan}64. ${gl_bai}安装seaweedfs对象存储" "64. 安装seaweedfs对象存储")"
-    echo -e "$(panel_menu_item_green_if_installed 65 "${gl_kjlan}65. ${gl_bai}安装caddy DNS版（官方版使用58） ${gl_huang}★${gl_bai}" "65. 安装caddy DNS版（官方版使用58） ★")\033[48G$(panel_menu_item_green_if_installed 66 "${gl_kjlan}66. ${gl_bai}安装65caddy DNS配置版" "66. 安装65caddy DNS配置版")"
+    echo -e "$(panel_menu_item_green_if_installed 65 "${gl_kjlan}65. ${gl_bai}安装caddy DNS版（官方版使用58） ${gl_huang}★${gl_bai}" "65. 安装caddy DNS版（官方版使用58） ★")\033[48G$(panel_menu_item_green_if_installed 66 "${gl_kjlan}66. ${gl_bai}WireGuard内网HTTPS中转" "66. WireGuard内网HTTPS中转")"
     echo -e "$(panel_menu_item_green_if_installed 67 "${gl_kjlan}67. ${gl_bai}ownCloud网盘安装 ${gl_huang}★${gl_bai}" "67. ownCloud网盘安装 ★")\033[48G$(panel_menu_item_green_if_installed 68 "${gl_kjlan}68. ${gl_bai}安装M38u8安装完成使用58添加反代" "68. 安装M38u8安装完成使用58添加反代")"
     echo -e "$(panel_menu_item_green_if_installed 69 "${gl_kjlan}69. ${gl_bai}it-tools工具箱 ${gl_huang}★${gl_bai}" "69. it-tools工具箱 ★")\033[48G$(panel_menu_item_green_if_installed 70 "${gl_kjlan}70. ${gl_bai}安装盘搜" "70. 安装盘搜")"
     echo -e "${gl_kjlan}------------------------"
@@ -8718,10 +8719,8 @@ rm -rf /etc/x-ui"
         ;;
 
       66)
-        clear
-        echo "▶️ 正在启动caddy DNS配置版..."
-        bash <(curl -fsSL https://raw.githubusercontent.com/zaixiangjian/sh/main/anzhuangcaddydnspeizhipeizhiwenjian.sh)
-        echo "✅ caddy DNS配置版 。"
+        run_local_first_app_script "▶️ HAProxy-WireGuard..." "/root/yingyong/66HAProxy-WireGuard.sh" "https://raw.githubusercontent.com/zaixiangjian/sh/main/yingyong/66HAProxy-WireGuard.sh" "linux_app_ports"
+        echo "✅ HAProxy-WireGuard 完成。"
         ;;
 
 
