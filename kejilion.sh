@@ -731,6 +731,7 @@ PY
 
 ldnmp_default_mysql_version="9.7"
 ldnmp_default_php_version="8.3"
+ldnmp_default_php74_version="8.4"
 ldnmp_selected_mysql_version="$ldnmp_default_mysql_version"
 ldnmp_selected_php_version="$ldnmp_default_php_version"
 ldnmp_selected_ioncube="n"
@@ -749,7 +750,7 @@ ldnmp_select_ioncube() {
   ldnmp_selected_ioncube="n"
   case "$scope" in
     both) prompt='为 php 和 php74 启用 ionCube Loader？（y 两套开启 / n 两套关闭，回车默认 n）：' ;;
-    php74) prompt='是否为 php74 安装 ionCube Loader？（y/n，回车默认 n 不启用）：' ;;
+    php74) prompt='是否为第二套 PHP（php74）安装 ionCube Loader？（y/n，回车默认 n）：' ;;
     *) prompt='是否安装ionCube Loader？（y/n，回车默认n）：' ;;
   esac
   while true; do
@@ -1093,14 +1094,9 @@ ldnmp_select_restore_php74_image() {
     fi
   fi
   printf '备份中的第二套 PHP 镜像：%s\n' "$archived"
-  if [ -n "$detected" ]; then
-    read -e -r -p "请输入第二套 PHP 版本（服务名 php74，回车默认 $detected）：" entered || return 1
-    version=${entered:-$detected}
-  else
-    echo '无法从备份或同镜像的本机容器识别原版本；不会按服务名猜成 PHP 7.4。'
-    read -e -r -p '请输入原第二套 PHP 版本（例如 8.2；回车取消）：' version || return 1
-    [ -n "$version" ] || return 1
-  fi
+  local default_version="${detected:-$ldnmp_default_php74_version}"
+  read -e -r -p "请输入第二套 PHP 版本（服务名 php74，回车默认 $default_version）：" entered || return 1
+  version=${entered:-$default_version}
   [[ "$version" =~ $version_pattern ]] || { echo 'PHP 版本格式无效，请填写主次版本，例如 8.2。' >&2; return 1; }
   ldnmp_restore_php74_image="php:${version}-fpm-alpine"
   if ! docker image inspect "$ldnmp_restore_php74_image" >/dev/null 2>&1; then
@@ -1280,7 +1276,11 @@ install_ldnmp() {
 
 
 	  for service in php php74; do
-	    ldnmp_apply_ioncube "$service" || { echo "LDNMP 的 $service/ionCube 配置失败，未确认安装完成。"; return 1; }
+	    if [ "$service" = php74 ] && [ -n "${ldnmp_restore_php74_ioncube:-}" ]; then
+	      ldnmp_selected_ioncube="$ldnmp_restore_php74_ioncube" ldnmp_apply_ioncube "$service" || { echo "LDNMP 的 $service/ionCube 配置失败，未确认安装完成。"; return 1; }
+	    else
+	      ldnmp_apply_ioncube "$service" || { echo "LDNMP 的 $service/ionCube 配置失败，未确认安装完成。"; return 1; }
+	    fi
 	    docker exec "$service" php -r 'exit(extension_loaded("pdo_mysql") && extension_loaded("redis") ? 0 : 1);' ||
 	      { echo "$service 缺少 MySQL 或 Redis 扩展，未确认安装完成。"; return 1; }
 	    ldnmp_wait_php_socket "$service" "$service" || return 1
@@ -6035,7 +6035,7 @@ linux_ldnmp() {
 			  echo "还原失败：/home/web 不能是符号链接。"
 			  break
 		  fi
-		  local archived_php74_image ldnmp_restore_php74_image
+		  local archived_php74_image ldnmp_restore_php74_image ldnmp_restore_php74_ioncube
 		  if ! archived_php74_image=$(ldnmp_validate_restore_socket "$filename" php74-image); then
 			  echo '完整还原仅支持 Host + Unix Socket 备份；未停止容器或改动现有目录。'
 			  break_end
@@ -6044,6 +6044,9 @@ linux_ldnmp() {
 		  echo "还原全站数据会使用备份中的 MySQL 数据目录，建议选择与备份创建时相同的 MySQL 主版本。"
 		  ldnmp_select_versions || { echo "已取消环境版本选择。"; break; }
 		  ldnmp_select_restore_php74_image "$archived_php74_image" || { echo '第二套 PHP 未准备完成，未停止原环境。'; break; }
+		  if ! ldnmp_restore_php74_ioncube=$(ldnmp_select_ioncube php74 >&2 && printf '%s' "$ldnmp_selected_ioncube"); then
+		    echo '已取消第二套 PHP 的 ionCube 选择，未停止原环境。'; break
+		  fi
 		  if [ -d /home/web ]; then
 			  if [ -e /home/web/docker-compose.yml ]; then
 				  (cd /home/web && docker compose down) || { echo '停止原环境失败，未清理目录。'; break; }
