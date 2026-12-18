@@ -744,12 +744,11 @@ ldnmp_detect_current_versions() {
   [ -n "$cur_php" ] && echo "当前 PHP：$cur_php"
 }
 
-# 安装和完整更新统一控制两套 PHP；单项更新只控制目标服务。
+# 新安装沿用一次选择；完整还原和完整更新分别选择两套 PHP 的 ionCube。
 ldnmp_select_ioncube() {
   local answer scope="${1:-main}" prompt
   ldnmp_selected_ioncube="n"
   case "$scope" in
-    both) prompt='为 php 和 php74 启用 ionCube Loader？（y 两套开启 / n 两套关闭，回车默认 n）：' ;;
     php74) prompt='是否为第二套 PHP（php74）安装 ionCube Loader？（y/n，回车默认 n）：' ;;
     *) prompt='是否安装ionCube Loader？（y/n，回车默认n）：' ;;
   esac
@@ -1961,14 +1960,33 @@ ldnmp_update_can_skip_recreate() {
   [ "$running" = "$container_id $image_id $hash" ] && ldnmp_update_readiness "$service"
 }
 
+ldnmp_select_update_php74_version() {
+  local current entered
+  current=$(docker exec php74 php -n -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;' 2>/dev/null) || current=
+  if [[ "$current" =~ ^[0-9]{1,2}\.[0-9]{1,2}$ ]]; then
+    read -e -r -p "请输入第二套 PHP 版本（服务名 php74，回车保留当前版本 $current）：" entered || return 1
+    entered=${entered:-$current}
+  else
+    read -e -r -p '无法读取当前第二套 PHP 版本，请手动输入版本（如 8.2，回车取消）：' entered || return 1
+    [ -n "$entered" ] || return 1
+  fi
+  [[ "$entered" =~ ^[0-9]{1,2}\.[0-9]{1,2}$ ]] || { echo '第二套 PHP 版本格式无效，请填写主次版本，例如 8.2。'; return 1; }
+  ldnmp_update_php74_version=$entered
+}
+
 ldnmp_update_prepared() (
   local choice="$1" mysql_version="${2:-}" php_version="${3:-}" ioncube="${4:-n}" mode="${5:-switch}"
-  local live=/home/web/docker-compose.yml work candidate model service base tag old_version new_version services changes
+  local php74_version="${6:-}" php74_ioncube="${7:-$ioncube}"
+  local live=/home/web/docker-compose.yml work candidate model service base tag old_version new_version services changes service_ioncube
   local -a targets=() php_targets=() dc=(docker compose --project-directory /home/web -f "$live")
   local -A prepared_ids=() old_ids=() prepared_tags=() running_images=() php_snapshots=()
   [ "$EUID" -eq 0 ] && [ -s "$live" ] && [ ! -L "$live" ] && [ ! -L /home/web ] || return 1
   case "$mysql_version" in ''|latest) ;; *[!0-9.]*|.*|*.) echo 'MySQL 版本格式错误。'; return 1;; esac
   case "$php_version" in '') ;; *[!0-9.]*|.*|*.) echo 'PHP 版本格式错误。'; return 1;; esac
+  if [ -n "$php74_version" ]; then
+    [[ "$choice" = all || "$choice" = php74 ]] && [[ "$php74_version" =~ ^[0-9]{1,2}\.[0-9]{1,2}$ ]] || return 1
+  fi
+  [[ "$php74_ioncube" = y || "$php74_ioncube" = n ]] || return 1
   exec 8>/run/kejilion-ldnmp-update.lock || return 1
   flock -n 8 || { echo '已有 LDNMP 更新正在进行。'; return 1; }
   # Fixed private staging slot under the update lock; no accumulating backup files.
@@ -1999,6 +2017,10 @@ ldnmp_update_prepared() (
   esac
   [ -z "$mysql_version" ] || ldnmp_compose_set_image mysql "mysql:$mysql_version" "$candidate" || return 1
   [ -z "$php_version" ] || ldnmp_compose_set_image php "php:$php_version-fpm-alpine" "$candidate" || return 1
+  if [ -n "$php74_version" ]; then
+    [[ " ${php_targets[*]} " == *' php74 '* ]] || return 1
+    ldnmp_compose_set_image php74 "php:$php74_version-fpm-alpine" "$candidate" || return 1
+  fi
   case "$choice" in all) ldnmp_compose_set_image nginx nginx:alpine "$candidate" && ldnmp_compose_set_image redis redis:alpine "$candidate" || return 1;; esac
   if [ "$choice" = nginx ] && grep -Eq '^[[:blank:]]*image:[[:blank:]]+kejilion-rollback/nginx:' "$candidate"; then
     ldnmp_compose_set_image nginx nginx:alpine "$candidate" || return 1
@@ -2069,7 +2091,9 @@ LDNMP_MYSQL_CHECK
           exit 1
         ' || return 1 ;;
       php|php74)
-        tag=$(ldnmp_stage_php_image "$service" "$tag" "$ioncube" "$work") || return 1
+        service_ioncube="$ioncube"
+        [ "$service" != php74 ] || service_ioncube="$php74_ioncube"
+        tag=$(ldnmp_stage_php_image "$service" "$tag" "$service_ioncube" "$work") || return 1
         ldnmp_compose_set_image "$service" "$tag" "$candidate" || return 1 ;;
     esac
     prepared_ids[$service]=$(docker image inspect "$tag" --format '{{.Id}}') || return 1
@@ -6233,9 +6257,15 @@ linux_ldnmp() {
 				  [Yy])
 					send_stats "完整更新LDNMP环境"
 					echo "完整更新先预检，MySQL 仅允许同一版本线且不降级。"
-					ldnmp_select_versions both || { echo "已取消环境版本选择。"; break; }
+					local php74_services ldnmp_update_php74_version= ldnmp_update_php74_ioncube=n
+					php74_services=$(docker compose -f /home/web/docker-compose.yml config --services) || { echo '无法读取 Compose 服务，未更新。'; break; }
+					ldnmp_select_versions || { echo "已取消环境版本选择。"; break; }
+					if grep -Fxq php74 <<< "$php74_services"; then
+					  ldnmp_select_update_php74_version || { echo '已取消第二套 PHP 版本选择。'; break; }
+					  ldnmp_update_php74_ioncube=$(ldnmp_select_ioncube php74 >&2 && printf '%s' "$ldnmp_selected_ioncube") || { echo '已取消第二套 PHP 的 ionCube 选择。'; break; }
+					fi
 					ldnmp_cert_renewal_sync refresh || :
-					ldnmp_update_prepared all "$ldnmp_selected_mysql_version" "$ldnmp_selected_php_version" "$ldnmp_selected_ioncube" || echo "完整更新未完成，请检查上方错误。"
+					ldnmp_update_prepared all "$ldnmp_selected_mysql_version" "$ldnmp_selected_php_version" "$ldnmp_selected_ioncube" switch "$ldnmp_update_php74_version" "$ldnmp_update_php74_ioncube" || echo "完整更新未完成，请检查上方错误。"
 					;;
 				  *)
 					;;
@@ -6246,8 +6276,10 @@ linux_ldnmp() {
 			  phpmyadmin_upgrade
 				  ;;
 			  7)
+			  local ldnmp_update_php74_version
+			  ldnmp_select_update_php74_version || break
 			  ldnmp_select_ioncube php74 || break
-			  ldnmp_update_prepared php74 '' '' "$ldnmp_selected_ioncube" || echo "更新 php74 失败，请检查上方错误。"
+			  ldnmp_update_prepared php74 '' '' "$ldnmp_selected_ioncube" switch "$ldnmp_update_php74_version" "$ldnmp_selected_ioncube" || echo "更新 php74 失败，请检查上方错误。"
 				  ;;
 
 			  8)
