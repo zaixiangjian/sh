@@ -26,22 +26,27 @@ locked() (
     flock -n 9 || { error "其他 Nexterm 操作正在执行。"; exit 1; }
     "$@"
 )
-select_port() {
-    local address port
+select_bind() {
+    local address
     while true; do
-        IFS= read -r -p "绑定地址（127.0.0.1 或 0.0.0.0，回车默认127.0.0.1）：" address || return 1
+        IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' address || return 1
         address=${address:-127.0.0.1}
         case "$address" in 127.0.0.1|0.0.0.0) break ;; *) error "地址无效。" ;; esac
     done
+    BIND_IP=$address
+    if [[ $BIND_IP == 0.0.0.0 ]]; then echo "提示：监听所有IPv4网卡，请配置防火墙和访问控制。"; fi
+    return 0
+}
+select_port() {
+    local port
+    select_bind || return 1
     while true; do
         IFS= read -r -p "本地端口（回车默认6989）：" port || return 1
         port=${port:-6989}
         if [[ $port =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )); then PORT=$((10#$port)); break; fi
         error "端口必须为1–65535。"
     done
-    BIND_IP=$address
     echo "端口映射：$BIND_IP:$PORT -> 容器6989"
-    if [[ $BIND_IP == 0.0.0.0 ]]; then echo "提示：监听所有IPv4网卡，请配置防火墙和访问控制。"; fi
     return 0
 }
 verify_container() {
@@ -233,7 +238,9 @@ update_app() (
     docker inspect "$NAME" > "$work/inspect.json" || exit 1
     helper config "$work/inspect.json" "$work/env" "$DATA_DIR" > "$work/config" || exit 1
     mapfile -t config < "$work/config"
-    BIND_IP=${config[0]}; PORT=${config[1]}
+    PORT=${config[1]}
+    echo "当前端口映射：${config[0]}:$PORT -> 容器6989"
+    select_bind || exit 0
     docker pull "$image" || exit 1
     old="$NAME-before-update-$(date +%Y%m%d%H%M%S)-$$"
     rollback=$(mktemp -d "$(dirname "$DATA_DIR")/.nexterm-before-update.XXXXXX") || exit 1
@@ -244,7 +251,7 @@ update_app() (
     if docker run -d --ulimit core=0:0 --name "$NAME" --env-file "$work/env" --restart "${config[2]}" -p "$BIND_IP:$PORT:6989" -v "$DATA_DIR:/app/data" "$image" && verify_container; then
         docker rm "$old" >/dev/null || { error "旧容器清理失败：$old"; exit 1; }
         rm -rf -- "$rollback" || { error "更新成功，但临时旧数据清理失败：$rollback"; exit 1; }
-        echo "更新完成：$image；保留原端口、环境变量、密钥和重启策略。"
+        echo "更新完成：$image；端口映射：$BIND_IP:$PORT -> 6989；保留环境变量、密钥和重启策略。"
     else
         if exists; then docker rm -f "$NAME" >/dev/null || { error "失败容器无法移除，原数据：$rollback"; exit 1; }; fi
         failed=$(mktemp -d "$(dirname "$DATA_DIR")/.nexterm-failed-update.XXXXXX") || exit 1

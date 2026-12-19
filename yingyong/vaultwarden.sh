@@ -125,18 +125,32 @@ container_exists() {
     docker container inspect "$CONTAINER" >/dev/null 2>&1
 }
 
+select_vaultwarden_bind() {
+    local -n selected_bind=$1
+    while true; do
+        IFS= read -r -p '请输入地址（回车默认 127.0.0.1；可输入0.0.0.0允许公网IP加端口访问）：' selected_bind || return 1
+        selected_bind=${selected_bind:-127.0.0.1}
+        case "$selected_bind" in
+            127.0.0.1) return 0 ;;
+            0.0.0.0) echo '提示：监听所有IPv4网卡，请配置防火墙和访问控制。'; return 0 ;;
+            *) echo '绑定地址无效。' ;;
+        esac
+    done
+}
+
 install_app_unlocked() {
-    local image="$1"
+    local image="$1" bind
     require_docker || return 1
     if container_exists; then
         echo "容器 $CONTAINER 已存在，请使用更新菜单；不会覆盖现有部署。"
         return 1
     fi
+    select_vaultwarden_bind bind || return 1
     docker pull "$image" || return 1
     mkdir -p "$INSTALL_DIR/data" || return 1
     if ! docker run -d --name "$CONTAINER" \
         -e SIGNUPS_ALLOWED=false -e WEB_VAULT_ENABLED=false --restart always \
-        -p 3280:80 -v "$INSTALL_DIR/data:/data" "$image"; then
+        -p "$bind:3280:80" -v "$INSTALL_DIR/data:/data" "$image"; then
         echo "安装失败，数据目录已保留。请检查容器日志与端口占用。"
         return 1
     fi
@@ -145,7 +159,7 @@ install_app_unlocked() {
         return 1
     fi
     echo "安装完成：$image"
-    echo "访问端口：3280；请通过 HTTPS 反向代理访问。"
+    echo "端口映射：$bind:3280 -> 80；请通过 HTTPS 反向代理访问。"
     echo "注册已禁用；全新密码库需要另行安排首个账户创建。"
     echo "数据目录：$INSTALL_DIR/data"
 }
@@ -163,19 +177,22 @@ verify_running() {
 }
 
 update_app_unlocked() {
-    local image="$1" old running backup tmp
+    local image="$1" old running backup tmp bind=
     local web_enabled="${2:-}"
     [[ -z $web_enabled || $web_enabled == true || $web_enabled == false ]] || return 1
     require_docker || return 1
     command -v python3 >/dev/null 2>&1 || { echo "更新需要 python3。"; return 1; }
     container_exists || { echo "未安装，请先选择安装。"; return 1; }
+    if [[ -z $web_enabled ]]; then
+        select_vaultwarden_bind bind || return 1
+    fi
     tmp="$(mktemp -d)" || return 1
     chmod 700 "$tmp"
     if ! docker inspect "$CONTAINER" > "$tmp/inspect.json"; then
         rm -rf -- "$tmp"; return 1
     fi
     # 从实际容器复制环境、数据挂载、端口、重启策略等；敏感信息不输出。
-    if ! python3 - "$tmp/inspect.json" "$tmp/args" "$image" "$web_enabled" <<'PY'
+    if ! python3 - "$tmp/inspect.json" "$tmp/args" "$image" "$web_enabled" "$bind" <<'PY'
 import json, sys, subprocess
 c = json.load(open(sys.argv[1]))[0]
 h, cfg = c['HostConfig'], c['Config']
@@ -218,9 +235,13 @@ for m in c.get('Mounts', []):
     source = m['Source'] if m['Type'] == 'bind' else m['Name']
     mode = m.get('Mode') or ('rw' if m.get('RW') else 'ro')
     args += ['-v', source + ':' + m['Destination'] + ':' + mode]
-for port, bindings in (h.get('PortBindings') or {}).items():
+ports = h.get('PortBindings') or {}
+bind = sys.argv[5]
+if bind and (set(ports) != {'80/tcp'} or len(ports['80/tcp'] or []) != 1 or h.get('NetworkMode') in ('host', 'none')):
+    sys.exit('无法安全切换现有端口映射，请使用原部署工具更新。')
+for port, bindings in ports.items():
     for b in bindings or []:
-        ip = b.get('HostIp', '')
+        ip = bind or b.get('HostIp', '')
         if ':' in ip:
             ip = '[' + ip + ']'
         args += ['-p', (ip + ':' if ip else '') + b['HostPort'] + ':' + port]
@@ -270,6 +291,7 @@ PY
             echo "Web密码库设置已应用；完整数据备份：$data_backup"
         else
             echo "更新完成：$image；Vaultwarden 已启动。"
+            docker port "$CONTAINER" 80/tcp
             echo "旧容器：$backup；旧镜像：$old；完整数据备份：$data_backup"
         fi
         return 0
@@ -466,7 +488,7 @@ PY
 }
 
 restore_app_unlocked() {
-    local choice answer selected tmp listing stage before failed index fresh=no
+    local choice answer selected tmp listing stage before failed index fresh=no bind
     local -a files=()
     command -v python3 >/dev/null 2>&1 || { echo "恢复需要 python3。"; return 1; }
     listing="$(mktemp)" || return 1
@@ -501,6 +523,7 @@ restore_app_unlocked() {
         echo "未发现容器：校验备份后，将使用官方镜像创建 vaultwarden，端口3280，禁止新注册。"
         IFS= read -r -p "确认创建并恢复请输入小写 yes：" answer || return 0
         [[ "$answer" == yes ]] || return 0
+        select_vaultwarden_bind bind || return 0
     fi
     [[ ! -L "$selected" && -f "$selected" ]] || { echo "备份文件不可用。"; return 1; }
     mkdir -p "$(dirname "$INSTALL_DIR")" || return 1
@@ -527,10 +550,10 @@ restore_app_unlocked() {
         fi
         rmdir "$stage"
         if docker run -d --name "$CONTAINER" -e SIGNUPS_ALLOWED=false -e WEB_VAULT_ENABLED=false --restart always \
-            -p 3280:80 -v "$INSTALL_DIR/data:/data" "$OFFICIAL_IMAGE" && verify_running; then
+            -p "$bind:3280:80" -v "$INSTALL_DIR/data:/data" "$OFFICIAL_IMAGE" && verify_running; then
             rm -rf -- "$before" || { echo "恢复已成功，但临时旧数据清理失败：$before"; return 1; }
             echo "恢复完成并已创建容器：$selected"
-            echo "数据目录：$INSTALL_DIR/data；端口3280；请配置原来的 HTTPS 反向代理。"
+            echo "数据目录：$INSTALL_DIR/data；端口映射：$bind:3280 -> 80；请配置原来的 HTTPS 反向代理。"
             return 0
         fi
         if container_exists; then
