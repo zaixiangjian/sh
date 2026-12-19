@@ -1044,6 +1044,7 @@ for name in ("php", "php74"):
 
 ldnmp_validate_restore_socket() (
   local candidate
+  cd /home/ || return 1
   candidate=$(mktemp /home/.kejilion-lnmp-restore.XXXXXX) || return 1
   trap 'rm -f -- "$candidate"' EXIT
   python3 - "$1" "$candidate" <<'LDNMP_RESTORE_CHECK' || return 1
@@ -1245,8 +1246,8 @@ install_ldnmp() {
 		  "docker restart php74 > /dev/null 2>&1"
 
 		  # redis调优
-		  "docker exec -it redis redis-cli CONFIG SET maxmemory 512mb > /dev/null 2>&1"
-		  "docker exec -it redis redis-cli CONFIG SET maxmemory-policy allkeys-lru > /dev/null 2>&1"
+		  "docker exec redis redis-cli CONFIG SET maxmemory 512mb > /dev/null 2>&1"
+		  "docker exec redis redis-cli CONFIG SET maxmemory-policy allkeys-lru > /dev/null 2>&1"
 
 	  )
 
@@ -6159,8 +6160,8 @@ linux_ldnmp() {
 
 
 				  cd /home/web && docker compose restart
-				  docker exec -it redis redis-cli CONFIG SET maxmemory 512mb
-				  docker exec -it redis redis-cli CONFIG SET maxmemory-policy allkeys-lru
+				  docker exec redis redis-cli CONFIG SET maxmemory 512mb
+				  docker exec redis redis-cli CONFIG SET maxmemory-policy allkeys-lru
 
 				  echo "LDNMP环境已设置成 标准模式"
 
@@ -6189,8 +6190,8 @@ linux_ldnmp() {
 
 				  cd /home/web && docker compose restart
 
-				  docker exec -it redis redis-cli CONFIG SET maxmemory 1024mb
-				  docker exec -it redis redis-cli CONFIG SET maxmemory-policy allkeys-lru
+				  docker exec redis redis-cli CONFIG SET maxmemory 1024mb
+				  docker exec redis redis-cli CONFIG SET maxmemory-policy allkeys-lru
 
 				  echo "LDNMP环境已设置成 高性能模式"
 
@@ -6323,11 +6324,12 @@ linux_ldnmp() {
 		read -e -p "$(echo -e "${gl_hong}强烈建议：${gl_bai}先备份全部网站数据，再卸载LDNMP环境。确定删除所有网站数据吗？(Y/N): ")" choice
 		case "$choice" in
 		  [Yy])
-			cd /home/web/
+			cd /home/web/ || { echo '无法进入 /home/web，未执行卸载。'; break; }
 			docker compose down
 			docker compose down --rmi all
 			docker compose -f docker-compose.phpmyadmin.yml down > /dev/null 2>&1
 			docker compose -f docker-compose.phpmyadmin.yml down --rmi all > /dev/null 2>&1
+			cd /home/ || { echo '无法切回 /home，未删除网站目录。'; break; }
 			rm -rf /home/web
 			;;
 		  [Nn])
