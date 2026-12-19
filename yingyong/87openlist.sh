@@ -233,19 +233,37 @@ def ftps_anchor_ready():
         return p.returncode==0 and 'shared' in p.stdout.strip().split(',')
     except (OSError,subprocess.TimeoutExpired):return False
 
+def normalized_ports(ports):
+    return {dest: sorted((b.get('HostIp') or '0.0.0.0', b['HostPort']) for b in bindings)
+            for dest, bindings in (ports or {}).items() if bindings}
+
+def uniform_ports(ports, address):
+    if address not in ('127.0.0.1', '0.0.0.0'):
+        raise RuntimeError('绑定地址无效，未替换容器')
+    result, owners = {}, {}
+    for dest, bindings in normalized_ports(ports).items():
+        for _, host_port in bindings:
+            key = (host_port, dest.rsplit('/', 1)[-1])
+            if owners.setdefault(key, dest) != dest:
+                raise RuntimeError('统一绑定后宿主机端口冲突：' + host_port)
+            mapping = {'HostIp': address, 'HostPort': host_port}
+            entries = result.setdefault(dest, [])
+            if mapping not in entries:
+                entries.append(mapping)
+    return result
+
 def update():
     safe_paths()
     x = inspect(name)
     validate(x)
     if any(m.get('Destination')=='/mnt/ftps' for m in x['Mounts']):
         if not ftps_anchor_ready():raise RuntimeError('FTPS父挂载点未就绪或不是shared，拒绝更新')
+    original_ports = x['HostConfig']['PortBindings']
+    ports = uniform_ports(original_ports, s3_bind)
     docker('pull', image)
     target = json.loads(docker('image', 'inspect', image))[0]['Id']
-    primary = x['HostConfig']['PortBindings']['5244/tcp']
-    if s3_bind not in ('127.0.0.1', '0.0.0.0') or len(primary) != 1:
-        raise RuntimeError('绑定地址无效或网页端口存在多个映射，未替换容器')
-    if target == x['Image'] and primary[0]['HostIp'] == s3_bind:
-        print('实际镜像与绑定地址已一致，无需重建。')
+    if target == x['Image'] and normalized_ports(original_ports) == normalized_ports(ports):
+        print('实际镜像与所有已发布端口的绑定地址均一致，无需重建。')
         return
     hc, cfg = x['HostConfig'], x['Config']
     # 环境只保存在临时内存文件系统中，结束即清理；不生成恢复材料。
@@ -263,11 +281,9 @@ def update():
                 '--user', cfg['User'], '--env-file', str(env),
                 '-v', str(root / 'data') + ':/opt/openlist/data']
         if any(m.get('Destination')=='/mnt/ftps' for m in x['Mounts']):args+=['-v','/home/docker/挂载目录:/mnt/ftps:rw,rslave']
-        for port, binds in (hc.get('PortBindings') or {}).items():
-            for bind in binds or []:
-                ip = s3_bind if port == '5244/tcp' else bind['HostIp']
-                ip = '[' + ip + ']' if ':' in ip else ip
-                args += ['-p', (ip + ':' if ip else '') + bind['HostPort'] + ':' + port]
+        for port, binds in ports.items():
+            for bind in binds:
+                args += ['-p', bind['HostIp'] + ':' + bind['HostPort'] + ':' + port]
         for k, v in (cfg.get('Labels') or {}).items():
             args += ['--label', k + '=' + v]
         lc = hc.get('LogConfig') or {}
@@ -282,13 +298,15 @@ def update():
             y = inspect(new_id)
             if y['Image'] != target:
                 raise RuntimeError('新容器镜像校验失败')
+            if normalized_ports(y['HostConfig'].get('PortBindings')) != normalized_ports(ports):
+                raise RuntimeError('新容器端口映射校验失败，未替换原容器')
             docker('rm', '-f', x['Id'])
             removed = True
             docker('rename', new_id, name)
             if x['State']['Running']:
                 docker('start', new_id)
                 ready(new_id)
-            print(f'直接更新完成，网页绑定：{s3_bind}；保留原端口、数据目录和环境变量。')
+            print(f'直接更新完成，所有已发布端口统一绑定：{s3_bind}；保留端口号、协议、数据目录和环境变量。')
             if not x['State']['Running']:
                 print('原实例已停止，新实例保持停止。')
         except BaseException:
@@ -322,11 +340,18 @@ def s3_switch():
         if type(port) is not int or not 1<=port<=65535 or port==5244: raise RuntimeError('需要独立有效 S3 端口')
         hc,runtime=x['HostConfig'],x['Config']
         if any(e.split('=',1)[0].upper().endswith(('S3_ENABLE','S3_PORT')) for e in runtime.get('Env',[])): raise RuntimeError('存在S3环境变量覆盖，拒绝修改')
-        if enabled and not mounting and (s3_bind not in ('127.0.0.1','0.0.0.0') or not s3_host_port.isdigit() or not 1<=int(s3_host_port)<=65535): raise RuntimeError('绑定地址/端口无效')
         ports=dict(hc.get('PortBindings') or {})
+        bind_address = s3_bind
         if not mounting:
             ports.pop(str(port)+'/tcp',None)
-            if enabled: ports[str(port)+'/tcp']=[{'HostIp':s3_bind,'HostPort':s3_host_port}]
+            if enabled:
+                web_addresses = {ip for ip, _ in normalized_ports(ports).get('5244/tcp', [])}
+                if len(web_addresses) != 1:
+                    raise RuntimeError('无法确定统一的网页绑定地址，请先用更新菜单统一端口')
+                bind_address = next(iter(web_addresses))
+                if not s3_host_port.isdigit() or not 1<=int(s3_host_port)<=65535: raise RuntimeError('S3宿主机端口无效')
+                ports[str(port)+'/tcp']=[{'HostIp':bind_address,'HostPort':s3_host_port}]
+                ports=uniform_ports(ports,bind_address)
         section['enable']=enabled; cfg['s3']=section; info=path.stat()
         def write(content):
             fd,tmp=tempfile.mkstemp(prefix='.s3-config.',dir=path.parent)
@@ -371,10 +396,10 @@ def s3_switch():
                 present=any(m.get('Destination')=='/mnt/ftps' and m.get('Propagation')=='rslave' for m in inspect(name)['Mounts'])
                 if present==detaching:raise RuntimeError('FTPS映射读回失败')
             if enabled and not mounting:
-                if not inspect(name)['HostConfig'].get('PortBindings',{}).get(str(port)+'/tcp'):raise RuntimeError('端口映射校验失败')
+                if normalized_ports(inspect(name)['HostConfig'].get('PortBindings')) != normalized_ports(ports):raise RuntimeError('端口映射校验失败')
                 for attempt in range(20):
                     try:
-                        with socket.create_connection(('127.0.0.1' if s3_bind=='0.0.0.0' else s3_bind,int(s3_host_port)),timeout=1):break
+                        with socket.create_connection(('127.0.0.1',int(s3_host_port)),timeout=1):break
                     except OSError:
                         if attempt==19:raise RuntimeError('S3端口验证超时')
                         time.sleep(1)
@@ -388,7 +413,7 @@ def s3_switch():
         elif mounting:print('FTPS映射已验证；本机存储根目录请填写 /mnt/ftps/唯一名称。旧容器已清理。')
         else:
             print('S3 已'+('启用' if enabled else '关闭')+'；旧容器已清理，未复制数据。')
-            if enabled:print('S3端口：'+s3_bind+':'+s3_host_port+'；未验证账号认证及网盘读写。')
+            if enabled:print('S3端口：'+bind_address+':'+s3_host_port+'；未验证账号认证及网盘读写。')
 
 def uninstall():
     safe_paths()
@@ -547,7 +572,8 @@ update_official() {
     [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] || { echo '绑定地址无效。' >&2; return 1; }
     require_docker || return 1
     echo "将更新当前实例，镜像来源：$IMAGE"
-    echo "将网页绑定设为 $bind；保留原端口、环境变量与数据，采用新镜像默认启动配置。"
+    echo "将所有已发布端口统一绑定到 $bind；保留端口号、协议、环境变量与数据。"
+    [[ $bind != 0.0.0.0 ]] || echo "注意：网页、S3 和其他已发布端口都会监听所有 IPv4 网卡。"
     echo "不创建配置备份、数据快照或回滚容器；更新失败需手动处理。请勿并发更新/卸载。"
     confirm || { echo "已取消"; return 0; }
     engine update "$bind"
@@ -1547,7 +1573,7 @@ except Exception:print('unknown')
 PY_STATE
 }
 openlist_s3_menu() {
-    local state choice bind port green='' yellow='' reset=''
+    local state choice port green='' yellow='' reset=''
     if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then green=$'\033[32m';yellow=$'\033[33m';reset=$'\033[0m';fi
     while true; do
         if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then clear;fi
@@ -1566,14 +1592,12 @@ openlist_s3_menu() {
             0:*) return 0 ;;
             1:disabled)
                 require_docker || { pause;continue; }
-                IFS= read -r -p "S3绑定地址（回车127.0.0.1，可选0.0.0.0）：" bind || return 0
-                bind=${bind:-127.0.0.1}
                 IFS= read -r -p "S3宿主机端口（回车5246）：" port || return 0
                 port=${port:-5246}
-                [[ $bind == 127.0.0.1 || $bind == 0.0.0.0 ]] && [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && ((10#$port<=65535)) || { echo "地址或端口无效";pause;continue; }
-                [[ $bind != 0.0.0.0 ]] || echo "注意：S3将监听外网，请配置认证、防火墙及HTTPS反向代理。"
+                [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && ((10#$port<=65535)) || { echo "端口无效";pause;continue; }
+                echo "S3 和其他已发布端口将沿用网页绑定地址；若网页监听 0.0.0.0，S3 也会监听所有 IPv4 网卡。"
                 echo "将重建当前容器并启用 S3，不复制数据，短暂中断服务。"
-                confirm && engine s3-enable "$bind" "$port"
+                confirm && engine s3-enable '' "$port"
                 ;;
             2:enabled)
                 require_docker || { pause;continue; }
