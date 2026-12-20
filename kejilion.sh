@@ -1,5 +1,5 @@
 #!/bin/bash
-sh_v="0.1.2"
+sh_v="0.1.3"
 
 bai='\033[0m'
 hui='\e[37m'
@@ -1062,29 +1062,45 @@ for name in ("php", "php74"):
 }
 
 ldnmp_validate_restore_socket() (
-  local candidate
+  local candidate probe
   cd /home/ || return 1
-  candidate=$(mktemp /home/.kejilion-lnmp-restore.XXXXXX) || return 1
-  trap 'rm -f -- "$candidate"' EXIT
+  probe=$(mktemp -d /home/.kejilion-lnmp-restore.XXXXXX) || return 1
+  trap 'rm -rf -- "$probe"' EXIT
+  candidate="$probe/docker-compose.yml"
   python3 - "$1" "$candidate" <<'LDNMP_RESTORE_CHECK' || return 1
-import sys, tarfile
+import pathlib, sys, tarfile
 try:
+    destination = pathlib.Path(sys.argv[2])
+    socket_files = {f'web/php-fpm-socket/{name}.conf' for name in ('php', 'php74')}
+    overrides = {}
     with tarfile.open(sys.argv[1], 'r|gz') as archive:
         found = None
         for member in archive:
-            if member.name not in ('web/docker-compose.yml', './web/docker-compose.yml'):
+            name = (member.name[2:] if member.name.startswith('./') else member.name).rstrip('/')
+            if name == 'web/php-fpm-socket' and not member.isdir():
+                raise ValueError('备份中的 PHP Socket 配置目录无效。')
+            if name in socket_files:
+                if name in overrides or not member.isfile() or not 0 < member.size <= 65536:
+                    raise ValueError('备份中的 PHP Socket 配置重复或不是有效的普通文件。')
+                overrides[name] = archive.extractfile(member).read()
+            if name != 'web/docker-compose.yml':
                 continue
             if found is not None or not member.isfile() or not 0 < member.size <= 1024 * 1024:
                 raise ValueError('备份中的 Compose 重复或不是有效的普通文件。')
             found = archive.extractfile(member).read()
         if not found:
             raise ValueError('备份缺少 web/docker-compose.yml。')
-    with open(sys.argv[2], 'wb') as candidate:
-        candidate.write(found)
+    destination.write_bytes(found)
+    if overrides:
+        directory = destination.parent / 'php-fpm-socket'
+        directory.mkdir()
+        for name, data in overrides.items():
+            (directory / pathlib.PurePosixPath(name).name).write_bytes(data)
 except (OSError, ValueError, tarfile.TarError) as exc:
     sys.exit(f'备份预检失败：{exc}')
 LDNMP_RESTORE_CHECK
   ldnmp_validate_socket_compose "$candidate" || return 1
+  ldnmp_prepare_php_socket_binds "$candidate" "$probe" php php74 || return 1
   if [ "${2:-}" = php74-image ]; then
     (set -o pipefail; docker compose -f "$candidate" config --format json | python3 -c '
 import json,sys
@@ -1123,22 +1139,124 @@ ldnmp_select_restore_php74_image() {
   fi
 }
 
-ldnmp_write_php_socket() {
-  local container="$1" service="$2"
-  case "$service" in php|php74) ;; *) return 1 ;; esac
-  docker exec -i "$container" sh -s -- "$service" <<'LDNMP_FPM_SOCKET'
-set -eu
-dir=/run/$1
-file=/usr/local/etc/php-fpm.d/zzz-kejilion-socket.conf
-test -d "$dir"
-umask 022
-printf '[www]\nlisten = %s/php-fpm.sock\nlisten.owner = 101\nlisten.group = 101\nlisten.mode = 0660\n' "$dir" > "$file"
-if ! output=$(php-fpm -tt 2>&1) || ! printf '%s\n' "$output" | grep -F "listen = $dir/php-fpm.sock" >/dev/null; then
-  rm -f -- "$file"
-  printf '%s\n' "$output" >&2
-  exit 1
-fi
+ldnmp_prepare_php_socket_binds() {
+  # The host files are the only managed listener overrides.
+  python3 - "$@" <<'LDNMP_FPM_SOCKET'
+import json, os, pathlib, re, subprocess, sys, tempfile
+compose = pathlib.Path(sys.argv[1]).absolute()
+root = pathlib.Path(sys.argv[2]).absolute()
+selected = sys.argv[3:]
+directory = root / 'php-fpm-socket'
+target = '/usr/local/etc/php-fpm.d/zzz-unix-socket.conf'
+legacy = '/usr/local/etc/php-fpm.d/zzzz-local-socket.conf'
+command = ['docker', 'compose', '--project-directory', str(root), '-f']
+
+def model(file):
+    run = subprocess.run(command + [str(file), 'config', '--format', 'json'], stdout=subprocess.PIPE, check=True)
+    return json.loads(run.stdout)['services']
+
+def validate_file(path, expected):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f'{path} 必须是普通文件，未覆盖。')
+    actual = [s.strip() for s in path.read_text().splitlines() if s.strip() and not s.lstrip().startswith((';', '#'))]
+    normalized = lambda s: re.sub(r'\s*=\s*', '=', s)
+    if not actual or actual[0] != '[www]' or sorted(map(normalized, actual[1:])) != sorted(map(normalized, expected[1:])):
+        raise ValueError(f'{path} 与预期的 PHP Socket 配置冲突，未覆盖。')
+
+try:
+    if not selected or set(selected) - {'php', 'php74'}:
+        raise ValueError('PHP Socket 服务名无效。')
+    if root.is_symlink() or compose.is_symlink() or directory.is_symlink():
+        raise ValueError('PHP Socket 配置路径不能是符号链接。')
+    services = model(compose)
+    if services['nginx'].get('network_mode') != 'host':
+        sys.exit(0)
+    original = compose.read_bytes()
+    lines = original.decode().splitlines(keepends=True)
+    files = {}
+    for name in selected:
+        path = directory / (name + '.conf')
+        expected = ['[www]', f'listen = /run/{name}/php-fpm.sock', 'listen.owner = 101', 'listen.group = 101', 'listen.mode = 0660']
+        if path.exists() or path.is_symlink():
+            validate_file(path, expected)
+        files[name] = (path, expected)
+        mounts = services[name].get('volumes', [])
+        volume = lambda vs: next((v['source'] for v in vs if v['type'] == 'volume' and v['target'] == '/run/' + name), None)
+        if not volume(mounts) or volume(mounts) != volume(services['nginx'].get('volumes', [])):
+            raise ValueError(f'{name} 缺少与 Nginx 共用的 Socket 卷。')
+        for v in mounts:
+            dest = v['target']
+            if dest in (target, legacy):
+                if v['type'] != 'bind' or pathlib.Path(v['source']) != path or not v.get('read_only'):
+                    raise ValueError(f'{name} 的 PHP Socket 配置挂载冲突。')
+            elif dest in ('/usr/local/etc/php-fpm.d', '/usr/local/etc/php-fpm.d/zzz-kejilion-socket.conf'):
+                raise ValueError(f'{name} 有其他 PHP-FPM 配置覆盖挂载，请先处理冲突。')
+        start = next(i for i, line in enumerate(lines) if line.rstrip() == '  ' + name + ':')
+        end = next((i for i in range(start+1, len(lines)) if lines[i].strip() and not lines[i].lstrip().startswith('#') and len(lines[i])-len(lines[i].lstrip()) <= 2), len(lines))
+        insert = next(i for i in range(start+1, end) if lines[i].rstrip() == '    volumes:') + 1
+        prefix = f'      - ./php-fpm-socket/{name}.conf:'
+        newline = '\r\n' if lines[insert-1].endswith('\r\n') else '\n'
+        relevant = [i for i in range(insert, end) if lines[i].rstrip() in (prefix + target + ':ro', prefix + legacy + ':ro')]
+        if len(relevant) != sum(v['target'] in (target, legacy) for v in mounts):
+            raise ValueError(f'{name} 的挂载格式非标准或重复，未修改。')
+        new_line = prefix + target + ':ro' + newline
+        if relevant:
+            lines[relevant[0]] = new_line
+            for i in reversed(relevant[1:]):
+                del lines[i]
+        else:
+            lines.insert(insert, new_line)
+
+    directory.mkdir(mode=0o755, exist_ok=True)
+    for path, expected in files.values():
+        if not path.exists() and not path.is_symlink():
+            with tempfile.NamedTemporaryFile(dir=directory, prefix='.socket-', delete=False) as stage:
+                pending = pathlib.Path(stage.name)
+                stage.write(('\n'.join(expected) + '\n').encode())
+            try:
+                os.chmod(pending, 0o644)
+                try:
+                    os.link(pending, path)
+                except FileExistsError:
+                    pass
+            finally:
+                pending.unlink()
+        validate_file(path, expected)
+    updated = ''.join(lines).encode()
+    if updated != original:
+        with tempfile.NamedTemporaryFile(dir=compose.parent, prefix='.php-socket-compose-', delete=False) as stage:
+            pending = pathlib.Path(stage.name)
+            stage.write(updated)
+        try:
+            result = model(pending)
+            for name, service in services.items():
+                if name not in selected and result[name] != service:
+                    raise ValueError(f'{name} 不应被本次 PHP Socket 配置修改。')
+            for name, (path, _) in files.items():
+                mounts = [v for v in result[name].get('volumes', []) if v['target'] in (target, legacy)]
+                if len(mounts) != 1 or mounts[0]['target'] != target or mounts[0]['source'] != str(path) or not mounts[0].get('read_only'):
+                    raise ValueError(f'{name} 的新 Socket 配置挂载未通过校验。')
+            if compose.read_bytes() != original:
+                raise ValueError('Compose 在预检期间已被修改，未覆盖。')
+            os.chmod(pending, compose.stat().st_mode & 0o777)
+            os.replace(pending, compose)
+        finally:
+            pending.unlink(missing_ok=True)
+except (OSError, ValueError, KeyError, StopIteration, subprocess.CalledProcessError) as exc:
+    sys.exit(f'PHP Socket 配置准备失败：{exc or "未找到标准服务或 volumes 列表"}')
 LDNMP_FPM_SOCKET
+}
+
+ldnmp_check_php_socket_image() {
+  local image="$1" service="$2" root="$3" output
+  output=$(docker run --rm --pull never --network none \
+    --mount "type=bind,src=$root/php-fpm-socket/$service.conf,dst=/usr/local/etc/php-fpm.d/zzz-unix-socket.conf,readonly" \
+    --entrypoint php-fpm "$image" -tt 2>&1) &&
+    grep -Eq "[[:blank:]]listen = /run/$service/php-fpm\.sock$" <<< "$output" &&
+    ! grep -E '[[:blank:]]listen = ' <<< "$output" | grep -Ev "[[:blank:]]listen = /run/$service/php-fpm\.sock$" >/dev/null || {
+      echo "$service 镜像没有按预期监听共享 Socket，未切换。" >&2
+      return 1
+    }
 }
 
 ldnmp_wait_php_socket() {
@@ -1164,16 +1282,15 @@ ldnmp_convert_site_fastcgi() {
 
 install_ldnmp() {
   local service
-
 	  ldnmp_validate_socket_compose /home/web/docker-compose.yml || return 1
+	  ldnmp_prepare_php_socket_binds /home/web/docker-compose.yml /home/web php php74 || return 1
 	  check_swap
 	  ldnmp_prepare_nginx_log_rotation || { echo "Nginx 日志轮转配置失败，已停止安装。"; return 1; }
 	  cd /home/web || return 1
 	  docker compose up -d php php74 redis || return 1
 	  for service in php php74; do
 	    ldnmp_use_official_alpine_source "$service" || { echo "$service 的 Alpine 软件源配置失败。" >&2; return 1; }
-	    ldnmp_write_php_socket "$service" "$service" && docker restart "$service" >/dev/null &&
-	      ldnmp_wait_php_socket "$service" "$service" || return 1
+	    ldnmp_wait_php_socket "$service" "$service" || return 1
 	  done
 	  ldnmp_convert_site_fastcgi /home/web/conf.d || return 1
 	  docker compose up -d || return 1
@@ -1848,14 +1965,6 @@ LDNMP_PHP_BUILD
   printf '%s\n' "$tag"
 }
 
-ldnmp_update_configure_php() {
-  local service="$1" mode
-  case "$service" in php|php74) ;; *) return 0 ;; esac
-  mode=$(docker inspect --type container --format '{{.HostConfig.NetworkMode}}' nginx) || return 1
-  [ "$mode" = host ] || return 0
-  ldnmp_write_php_socket "$service" "$service" && docker restart "$service" >/dev/null
-}
-
 ldnmp_update_readiness() {
   local service="$1" i reply
   case "$service" in
@@ -1950,14 +2059,14 @@ ldnmp_update_restore_service() {
     docker image tag "$previous_image" "$rollback_ref" || return 1
   fi
   cp -p -- "$work/before-service.yml" "$work/restore.yml" &&
-    ldnmp_compose_set_image "$service" "$rollback_ref" "$work/restore.yml" &&
-    cmp -s -- "$live" "$work/original" && mv -fT -- "$work/restore.yml" "$live" || return 1
+    ldnmp_compose_set_image "$service" "$rollback_ref" "$work/restore.yml" || return 1
+  case "$service" in php|php74) ldnmp_prepare_php_socket_binds "$work/restore.yml" "${live%/*}" "$service" || return 1 ;; esac
+  cmp -s -- "$live" "$work/original" && mv -fT -- "$work/restore.yml" "$live" || return 1
   current=$(docker inspect --type container --format '{{.Id}}' "$service" 2>/dev/null) || current=
   if [ "$current" != "$previous_container" ] || ! ldnmp_update_readiness "$service"; then
     docker compose --project-directory "${live%/*}" -f "$live" \
       up -d --no-deps --no-build --pull never --force-recreate "$service" || return 1
     [ "$(docker inspect --type container --format '{{.Image}}' "$service")" = "$previous_image" ] || return 1
-    ldnmp_update_configure_php "$service" || return 1
     ldnmp_update_readiness "$service" || return 1
   fi
   if [[ "$service" = php || "$service" = php74 ]] && docker inspect --type container nginx >/dev/null 2>&1; then
@@ -1971,7 +2080,7 @@ ldnmp_update_switch_service() {
   docker compose --project-directory "$project_dir" -f "$candidate" \
     up -d --no-deps --no-build --pull never --force-recreate "$service" &&
     [ "$(docker inspect --type container --format '{{.Image}}' "$service")" = "$image_id" ] &&
-    ldnmp_update_configure_php "$service" && ldnmp_update_readiness "$service" || return 1
+    ldnmp_update_readiness "$service" || return 1
   if [ "$service" = redis ]; then
     [ "$(docker exec redis redis-cli CONFIG SET maxmemory 512mb)" = OK ] &&
       [ "$(docker exec redis redis-cli CONFIG SET maxmemory-policy allkeys-lru)" = OK ] || return 1
@@ -2009,7 +2118,7 @@ ldnmp_select_update_php74_version() {
 ldnmp_update_prepared() (
   local choice="$1" mysql_version="${2:-}" php_version="${3:-}" ioncube="${4:-n}" mode="${5:-switch}"
   local php74_version="${6:-}" php74_ioncube="${7:-$ioncube}"
-  local live=/home/web/docker-compose.yml work candidate model service base tag old_version new_version services changes service_ioncube
+  local live=/home/web/docker-compose.yml work candidate model service base tag old_version new_version services changes service_ioncube nginx_mode
   local -a targets=() php_targets=() dc=(docker compose --project-directory /home/web -f "$live")
   local -A prepared_ids=() old_ids=() prepared_tags=() running_images=() php_snapshots=()
   [ "$EUID" -eq 0 ] && [ -s "$live" ] && [ ! -L "$live" ] && [ ! -L /home/web ] || return 1
@@ -2047,6 +2156,9 @@ ldnmp_update_prepared() (
       fi ;;
     *) return 1 ;;
   esac
+  if ((${#php_targets[@]})); then
+    ldnmp_prepare_php_socket_binds "$candidate" "${live%/*}" "${php_targets[@]}" || return 1
+  fi
   [ -z "$mysql_version" ] || ldnmp_compose_set_image mysql "mysql:$mysql_version" "$candidate" || return 1
   [ -z "$php_version" ] || ldnmp_compose_set_image php "php:$php_version-fpm-alpine" "$candidate" || return 1
   if [ -n "$php74_version" ]; then
@@ -2058,6 +2170,7 @@ ldnmp_update_prepared() (
     ldnmp_compose_set_image nginx nginx:alpine "$candidate" || return 1
   fi
   "${trial[@]}" config --format json > "$model" || return 1
+  nginx_mode=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"]["nginx"].get("network_mode") or "")' "$model") || return 1
   for service in "${targets[@]}"; do
     old_ids[$service]=$(docker inspect --type container --format '{{.Id}}' "$service") || return 1
     running_images[$service]=$(docker inspect --type container --format '{{.Image}}' "$service") || return 1
@@ -2126,6 +2239,9 @@ LDNMP_MYSQL_CHECK
         service_ioncube="$ioncube"
         [ "$service" != php74 ] || service_ioncube="$php74_ioncube"
         tag=$(ldnmp_stage_php_image "$service" "$tag" "$service_ioncube" "$work") || return 1
+        if [ "$nginx_mode" = host ]; then
+          ldnmp_check_php_socket_image "$tag" "$service" "${live%/*}" || return 1
+        fi
         ldnmp_compose_set_image "$service" "$tag" "$candidate" || return 1 ;;
     esac
     prepared_ids[$service]=$(docker image inspect "$tag" --format '{{.Id}}') || return 1
@@ -2155,6 +2271,7 @@ LDNMP_MYSQL_CHECK
     fi
     cp -p -- "$live" "$work/switch.yml" &&
       ldnmp_compose_set_image "$service" "${prepared_tags[$service]}" "$work/switch.yml" || return 1
+    case "$service" in php|php74) ldnmp_prepare_php_socket_binds "$work/switch.yml" "${live%/*}" "$service" || return 1 ;; esac
     if ldnmp_update_can_skip_recreate "$service" "${prepared_ids[$service]}" "${old_ids[$service]}" "$work/switch.yml" /home/web; then
       if [ "$service" = redis ]; then
         [ "$(docker exec redis redis-cli CONFIG SET maxmemory 512mb)" = OK ] &&
