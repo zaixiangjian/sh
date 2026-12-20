@@ -1189,7 +1189,7 @@ try:
             if dest in (target, legacy):
                 if v['type'] != 'bind' or pathlib.Path(v['source']) != path or not v.get('read_only'):
                     raise ValueError(f'{name} 的 PHP Socket 配置挂载冲突。')
-            elif dest in ('/usr/local/etc/php-fpm.d', '/usr/local/etc/php-fpm.d/zzz-kejilion-socket.conf'):
+            elif dest == '/usr/local/etc/php-fpm.d':
                 raise ValueError(f'{name} 有其他 PHP-FPM 配置覆盖挂载，请先处理冲突。')
         start = next(i for i, line in enumerate(lines) if line.rstrip() == '  ' + name + ':')
         end = next((i for i in range(start+1, len(lines)) if lines[i].strip() and not lines[i].lstrip().startswith('#') and len(lines[i])-len(lines[i].lstrip()) <= 2), len(lines))
@@ -14415,6 +14415,14 @@ else
 			case $1 in
 				cache) web_cache ;;
 				*) k_info ;;
+			esac
+			;;
+		*)
+			k_info
+			;;
+	esac
+fi
+ k_info ;;
 			esac
 			;;
 		*)
