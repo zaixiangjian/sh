@@ -1,5 +1,5 @@
 #!/bin/bash
-sh_v="0.1.4"
+sh_v="0.1.5"
 
 bai='\033[0m'
 hui='\e[37m'
@@ -2263,7 +2263,7 @@ for m in json.load(sys.stdin):
 )
 
 ldnmp_uninstall() (
-  local root=/home/web reply file project ids remaining id mounts
+  local root=/home/web reply file project ids remaining id details
   local -a manifests=()
   printf '将卸载 LDNMP 并删除 %s 及其中的网站、数据库和配置。/home 下的独立备份和共享镜像保留。\n' "$root"
   IFS= read -r -p '输入 yes 确认：' reply && [ "$reply" = yes ] || { echo '已取消。'; return 0; }
@@ -2290,11 +2290,24 @@ ldnmp_uninstall() (
   if grep -Eq '^(nginx|php|php74|mysql|redis|phpmyadmin)$' <<< "$remaining"; then
     echo '仍有目标同名容器，保留网站目录。' >&2; return 1
   fi
-  # Refuse deletion while any running container still has a bind into this tree.
+  # Ignore an ancestor-only bind (e.g. an independent backup container mounting /home).
   ids=$(docker ps -q) || return 1
   for id in $ids; do
-    mounts=$(docker inspect -f '{{json .Mounts}}' "$id") || return 1
-    python3 -c 'import json,sys,os; r=sys.argv[1]; assert not any(os.path.commonpath((r,p))==p or os.path.commonpath((r,p))==r for m in json.load(sys.stdin) if m.get("Type")=="bind" for p in [os.path.realpath(m["Source"])])' "$root" <<< "$mounts" || return 1
+    details=$(docker inspect --type container "$id") || return 1
+    python3 -c 'import json, os, sys
+root = os.path.realpath(sys.argv[1])
+blocked = False
+for container in json.load(sys.stdin):
+    for mount in container["Mounts"]:
+        if mount["Type"] != "bind":
+            continue
+        source = mount["Source"]
+        if os.path.commonpath((root, os.path.realpath(source))) == root:
+            name = container["Name"]
+            destination = mount["Destination"]
+            print(f"容器 {name} 仍挂载 {source} → {destination}，保留网站目录。", file=sys.stderr)
+            blocked = True
+sys.exit(1 if blocked else 0)' "$root" <<< "$details" || return 1
   done
   rm -rf --one-file-system -- "$root" && [ ! -e "$root" ] && echo 'LDNMP 已卸载。'
 )
@@ -6735,6 +6748,9 @@ linux_ldnmp() {
 		root_use
 		send_stats "卸载LDNMP环境"
 		ldnmp_uninstall || echo '卸载未完成，未继续删除网站目录。' >&2
+		printf '按任意键继续...'
+		read -n 1 -s -r || break
+		continue
 		;;
 
 	0)
