@@ -861,7 +861,7 @@ ldnmp_nginx_error_log_keep=7
 ldnmp_nginx_error_log_size_mb=10
 ldnmp_nginx_log_check_seconds=30
 
-ldnmp_prepare_nginx_log_rotation() {
+ldnmp_render_nginx_log_rotation() {
   local keep="$ldnmp_nginx_log_keep" size="$ldnmp_nginx_log_size_mb" interval="$ldnmp_nginx_log_check_seconds"
   local error_keep="$ldnmp_nginx_error_log_keep" error_size="$ldnmp_nginx_error_log_size_mb"
   local value
@@ -869,10 +869,6 @@ ldnmp_prepare_nginx_log_rotation() {
     case "$value" in ''|*[!0-9]*|0|0*) echo "Nginx 日志轮转参数必须为不带前导零的正整数。"; return 1 ;; esac
     [ "${#value}" -le 6 ] || { echo "Nginx 日志轮转参数过大。"; return 1; }
   done
-  command -v python3 >/dev/null 2>&1 || install python3
-  command -v python3 >/dev/null 2>&1 || return 1
-  mkdir -p /home/web//log/nginx-log /home/web/log/nginx || return 1
-  local hook=/home/web//log/nginx-log/40-size-rotate.sh
   {
     printf '#!/bin/sh\nACCESS_KEEP=%s\nACCESS_SIZE_MB=%s\nERROR_KEEP=%s\nERROR_SIZE_MB=%s\nCHECK_SECONDS=%s\n' "$keep" "$size" "$error_keep" "$error_size" "$interval"
     cat <<'NGINX_ROTATE'
@@ -924,7 +920,29 @@ while :; do
     sleep "$CHECK_SECONDS"
 done
 NGINX_ROTATE
-  } > "$hook" || return 1
+  }
+}
+
+ldnmp_restore_nginx_log_rotation_on_entry() (
+  local root=/home/web dir hook staged
+  dir=$root/log/nginx-log
+  hook=$dir/nginx-logrotation.sh
+  [[ -f $root/docker-compose.yml ]] || return 0
+  [[ ! -L $root && ! -L $root/log && ! -L $dir && ! -L $hook ]] || return 1
+  [[ ! -e $hook ]] || { [[ -f $hook ]]; return; }
+  mkdir -p -- "$dir" || return 1
+  staged=$(mktemp "$dir/.nginx-logrotation.XXXXXX") || return 1
+  trap 'rm -f -- "$staged"' EXIT
+  ldnmp_render_nginx_log_rotation > "$staged" && sh -n "$staged" && chmod 0755 "$staged" || return 1
+  ln -T -- "$staged" "$hook" 2>/dev/null || [[ -f $hook && ! -L $hook ]]
+)
+
+ldnmp_prepare_nginx_log_rotation() {
+  command -v python3 >/dev/null 2>&1 || install python3
+  command -v python3 >/dev/null 2>&1 || return 1
+  mkdir -p /home/web//log/nginx-log /home/web/log/nginx || return 1
+  local hook=/home/web//log/nginx-log/nginx-logrotation.sh
+  ldnmp_render_nginx_log_rotation > "$hook" || return 1
   chmod 0755 "$hook" || return 1
   # Add a read-only entrypoint hook mount only; leave ports/images/other mounts intact.
   python3 - /home/web/docker-compose.yml <<'PY'
@@ -935,11 +953,12 @@ start = next((i for i, line in enumerate(lines) if re.fullmatch(r'  nginx:\s*\n?
 if start is None:
     raise SystemExit('未找到标准 nginx Compose 服务，未添加轮转挂载。')
 end = next((i for i in range(start+1, len(lines)) if lines[i].strip() and not lines[i].lstrip().startswith('#') and len(lines[i])-len(lines[i].lstrip()) <= 2), len(lines))
-mount = '      - ./log/nginx-log/40-size-rotate.sh:/docker-entrypoint.d/40-size-rotate.sh:ro\n'
+mount = '      - ./log/nginx-log/nginx-logrotation.sh:/docker-entrypoint.d/nginx-logrotation.sh:ro\n'
 block = lines[start:end]
-existing = [i for i in range(start+1, end) if '/docker-entrypoint.d/40-size-rotate.sh' in lines[i]]
+hook_target = ':/docker-entrypoint.d/nginx-logrotation.sh:'
+existing = [i for i in range(start+1, end) if hook_target in lines[i]]
 if existing:
-    # 更新旧版挂载源路径，同时删除同一入口脚本的重复挂载。
+    # 只维护当前入口脚本的挂载，删除重复项。
     lines[existing[0]] = mount
     for i in reversed(existing[1:]):
         del lines[i]
@@ -1620,29 +1639,37 @@ ldnmp_check_migrated_site() {
 }
 
 ldnmp_prepare_https_proxy() (
-  local stage="$1" domain="$2" address="$3" port="$4" cert_name="$5" verify="$6"
+  local stage="$1" domain="$2" address="$3" port="$4" backend_name="${5:-}"
   wget -O "$stage" "${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/reverse-proxy-https.conf" || return 1
-  python3 - "$stage" "$domain" "$address" "$port" "$cert_name" "$verify" <<'LDNMP_HTTPS_PROXY'
+  python3 - "$stage" "$domain" "$address" "$port" "$backend_name" <<'LDNMP_HTTPS_PROXY'
 import ipaddress, pathlib, re, sys
-path, domain, address, port, cert_name, verify = sys.argv[1:]
+path, domain, address, port, backend_name = sys.argv[1:]
 hostname = r'[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*'
 try:
     addr = ipaddress.IPv4Address(address)
     assert not addr.is_unspecified and not addr.is_multicast
-    assert re.fullmatch(hostname, domain) and re.fullmatch(hostname, cert_name)
+    assert re.fullmatch(hostname, domain)
+    if backend_name:
+        assert len(backend_name) <= 253 and '.' in backend_name
+        assert all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in backend_name.split('.'))
     assert re.fullmatch(r'[0-9]{1,5}', port) and 1 <= int(port) <= 65535
-    assert verify == 'on' or (verify == 'off' and address == '127.0.0.1')
 except (AssertionError, ValueError):
-    sys.exit('域名、后端 IPv4、端口或证书校验选项无效。')
+    sys.exit('域名、后端 IPv4 或端口无效。')
 p = pathlib.Path(path)
 text = p.read_text()
-for old, new, count in (
+replacements = (
     ('server_name yuming.com;', 'server_name '+domain+';', 2),
     ('/certs/yuming.com_', '/certs/'+domain+'_', 2),
     ('https://0.0.0.0:0000/', f'https://{addr}:{int(port)}/', 1),
-    ('proxy_ssl_name upstream-cert.example;', 'proxy_ssl_name '+cert_name+';', 1),
-    ('proxy_ssl_verify on;', 'proxy_ssl_verify '+verify+';', 1),
-):
+    ('proxy_ssl_name upstream-cert.example;', 'proxy_ssl_name '+(backend_name or domain)+';', 1),
+    ('proxy_ssl_verify on;', 'proxy_ssl_verify '+('on' if backend_name else 'off')+';', 1),
+)
+if backend_name:
+    for directive in ('proxy_ssl_server_name on;', 'proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;'):
+        if text.count(directive) != 1:
+            sys.exit('HTTPS 反代模板缺少 SNI 或 CA 信任配置，未安装站点。')
+    replacements += (('proxy_set_header   Host $host;', 'proxy_set_header   Host '+backend_name+';', 1),)
+for old, new, count in replacements:
     if text.count(old) != count:
         sys.exit('HTTPS 反代模板缺少预期占位符，未安装站点。')
     text = text.replace(old, new)
@@ -1651,9 +1678,12 @@ LDNMP_HTTPS_PROXY
 )
 
 ldnmp_add_https_proxy() (
-  local address port cert_name verify=on answer target stage state
+  local mode="${1:-skip}" address port target stage state backend_name='' cert
   state=$(docker inspect -f '{{.State.Running}} {{.HostConfig.NetworkMode}}' nginx 2>/dev/null)
   [[ $state == 'true '* ]] || { echo '请先启动 Nginx。'; return 1; }
+  if [[ $mode == skip ]]; then
+    echo '此选项只适用于可信的本机或内网自签 HTTPS 后端。不验证后端证书，访客侧 HTTPS 不受影响。'
+  fi
   add_yuming
   target="/home/web/conf.d/$yuming.conf"
   [[ ! -e "$target" && ! -L "$target" ]] || { echo '站点配置已存在，未覆盖。'; return 1; }
@@ -1664,19 +1694,20 @@ ldnmp_add_https_proxy() (
     return 1
   fi
   read -r -e -p 'HTTPS 后端端口：' port || return 1
-  read -r -e -p "后端证书域名 / SNI（回车默认 $yuming）：" cert_name || return 1
-  cert_name=${cert_name:-$yuming}
-  if [[ $address == 127.0.0.1 ]]; then
-    echo '默认验证后端证书；只有可信的本机自签后端才建议跳过。'
-    read -r -e -p '跳过后端证书校验？输入 yes 跳过，回车保留校验：' answer || return 1
-    [[ $answer != yes ]] || verify=off
+  if [[ $mode == verify ]]; then
+    read -r -e -p "后端站点域名（用于 Host 和 TLS SNI，回车默认 $yuming）：" backend_name || return 1
+    backend_name=${backend_name:-$yuming}; backend_name=${backend_name,,}
+    [[ -n $backend_name ]] || return 1
   fi
   stage=$(mktemp /home/web/conf.d/.reverse-proxy-https.XXXXXX) || return 1
   trap 'rm -f -- "$stage"' EXIT
-  ldnmp_prepare_https_proxy "$stage" "$yuming" "$address" "$port" "$cert_name" "$verify" || {
+  ldnmp_prepare_https_proxy "$stage" "$yuming" "$address" "$port" "$backend_name" || {
     echo '无法准备 HTTPS 反代模板。请确认 reverse-proxy-https.conf 已上传到 GitHub 仓库根目录。'; return 1;
   }
-  install_ssltls || return 1
+  cert="/home/web/certs/${yuming}_cert.pem"
+  if [[ $mode != verify ]] || ! { [ -s "/home/web/certs/${yuming}_key.pem" ] && openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1; }; then
+    install_ssltls || return 1
+  fi
   [ -s "/home/web/certs/${yuming}_cert.pem" ] && [ -s "/home/web/certs/${yuming}_key.pem" ] || { echo '前端证书未就绪。'; return 1; }
   ln -T -- "$stage" "$target" || return 1
   if docker exec nginx nginx -t && docker exec nginx nginx -s reload; then
@@ -5276,6 +5307,10 @@ linux_ldnmp() {
   local renewal_notice=
   if [ "${1:-}" = check-renewal ]; then
     renewal_notice=$(ldnmp_cert_renewal_on_entry 2>&1) || :
+    local log_rotation_notice
+    if ! log_rotation_notice=$(ldnmp_restore_nginx_log_rotation_on_entry 2>&1); then
+      renewal_notice="${renewal_notice:+$renewal_notice$'\n'}Nginx 日志轮转脚本补回失败。${log_rotation_notice:+$'\n'$log_rotation_notice}"
+    fi
   fi
   while true; do
 	clear
@@ -5311,11 +5346,12 @@ linux_ldnmp() {
 	echo -e "${gl_huang}21.  ${gl_bai}仅安装nginx ${gl_huang}★${gl_bai}"
 	echo -e "${gl_huang}22.  ${gl_bai}站点重定向"
 	echo -e "${gl_huang}23.  ${gl_bai}站点反向代理-IP+端口 ${gl_huang}★${gl_bai}"
-	echo -e "${gl_huang}24.  ${gl_bai}站点反向代理-域名"
+	echo -e "${gl_huang}24.  ${gl_bai}站点反向代理-域名（不验证证书）"
 	echo -e "${gl_huang}25.  ${gl_bai}自定义静态站点"
 	echo -e "${gl_huang}26.  ${gl_bai}自定义 PHP 站点"
 	echo -e "${gl_huang}27.  ${gl_bai}安装Halo博客网站"
-	echo -e "${gl_huang}28.  ${gl_bai}站点反向代理-HTTPS 后端"
+	echo -e "${gl_huang}28.  ${gl_bai}添加TLS Skip Verify 反向代理"
+	echo -e "${gl_huang}29.  ${gl_bai}添加 HTTPS 域名反代（验证证书）"
 	echo -e "${gl_huang}------------------------"
 	echo -e "${gl_huang}31.  ${gl_bai}站点数据管理 ${gl_huang}★${gl_bai}"
 	echo -e "${gl_huang}32.  ${gl_bai}备份全站数据"
@@ -5737,6 +5773,9 @@ linux_ldnmp() {
 	  28)
 	  ldnmp_add_https_proxy || echo 'HTTPS 反代未完成，请检查上方提示。'
 		;;
+	  29)
+	  ldnmp_add_https_proxy verify || echo 'HTTPS 域名反代未完成，请检查上方提示。'
+		;;
 
 	31)
 	root_use
@@ -5749,12 +5788,31 @@ linux_ldnmp() {
 
 		echo "站点信息                      证书到期时间"
 		echo "------------------------"
+		local cert_file domain expire_date expiry now formatted_date cert_color
+		now=$(date +%s)
 		for cert_file in /home/web/certs/*_cert.pem; do
-		  domain=$(basename "$cert_file" | sed 's/_cert.pem//')
-		  if [ -n "$domain" ]; then
-			expire_date=$(openssl x509 -noout -enddate -in "$cert_file" | awk -F'=' '{print $2}')
-			formatted_date=$(date -d "$expire_date" '+%Y-%m-%d')
-			printf "%-30s%s\n" "$domain" "$formatted_date"
+		  [[ -f $cert_file ]] || continue
+		  domain=${cert_file##*/}
+		  domain=${domain%_cert.pem}
+		  [[ -n $domain ]] || continue
+		  if ! expire_date=$(LC_ALL=C openssl x509 -noout -enddate -in "$cert_file" 2>/dev/null) ||
+		     [[ $expire_date != notAfter=?* ]] ||
+		     ! expiry=$(LC_ALL=C date -d "${expire_date#notAfter=}" +%s 2>/dev/null); then
+			printf '%-30s%s\n' "$domain" '无法读取'
+			continue
+		  fi
+		  formatted_date=$(date -d "@$expiry" '+%Y-%m-%d')
+		  if (( expiry <= now )); then
+			cert_color=$gl_hong
+		  elif (( expiry - now <= 10 * 86400 )); then
+			cert_color=$gl_huang
+		  else
+			cert_color=$gl_lv
+		  fi
+		  if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
+			printf '%-30s%b%s%b\n' "$domain" "$cert_color" "$formatted_date" "$gl_bai"
+		  else
+			printf '%-30s%s\n' "$domain" "$formatted_date"
 		  fi
 		done
 
