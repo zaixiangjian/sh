@@ -1001,10 +1001,10 @@ install_ldnmp_conf() {
         ldnmp_apply_versions "$ldnmp_selected_mysql_version" "$ldnmp_selected_php_version" "$candidate" &&
         ldnmp_validate_socket_compose "$candidate" || return 1
       [ ! -L /home/web ] && [ ! -e /home/web/docker-compose.yml ] && [ ! -L /home/web/docker-compose.yml ] || return 1
-      for dir in html mysql certs conf.d stream.d redis log log/nginx letsencrypt letsencrypt/.well-known letsencrypt/.well-known/acme-challenge; do
+      for dir in html mysql certs conf.d redis log log/nginx letsencrypt letsencrypt/.well-known letsencrypt/.well-known/acme-challenge; do
         [ ! -L "/home/web/$dir" ] || return 1
       done
-      (umask 022; mkdir -p /home/web/{html,mysql,certs,conf.d,stream.d,redis,log/nginx,letsencrypt/.well-known/acme-challenge}) || return 1
+      (umask 022; mkdir -p /home/web/{html,mysql,certs,conf.d,redis,log/nginx,letsencrypt/.well-known/acme-challenge}) || return 1
       # Commit Compose last; it is the existing-install marker checked by the menu.
       for file in nginx.conf conf.d/default.conf certs/{default_server.key,default_server.crt,ticket12.key,ticket13.key}; do
         mv -fT -- "$stage/$file" "/home/web/$file" || return 1
@@ -14656,6 +14656,10 @@ else
 			;;
 		*)
 			k_info
+			;;
+	esac
+fi
+fo
 			;;
 	esac
 fi
