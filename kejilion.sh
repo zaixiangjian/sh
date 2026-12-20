@@ -1,5 +1,5 @@
 #!/bin/bash
-sh_v="0.1.3"
+sh_v="0.1.4"
 
 bai='\033[0m'
 hui='\e[37m'
@@ -195,24 +195,12 @@ kejilion() {
 
 
 check_port() {
-
-	docker rm -f nginx >/dev/null 2>&1
-
-	# 定义要检测的端口
-	PORT=80
-
-	# 检查端口占用情况
-	result=$(ss -tulpn | grep ":\b$PORT\b")
-
-	# 判断结果并输出相应信息
-	if [ -n "$result" ]; then
-			clear
-			echo -e "${gl_hong}注意: ${gl_bai}端口 ${gl_huang}$PORT${gl_bai} 已被占用，无法安装环境，卸载以下程序后重试！"
-			echo "$result"
-			send_stats "端口冲突无法安装建站环境"
-			break_end
-			linux_ldnmp
-
+	local tcp udp
+	tcp=$(ss -H -ltnp '( sport = :80 or sport = :443 )') &&
+	  udp=$(ss -H -lunp 'sport = :443') || { echo '无法检查 80/443 端口，未继续。' >&2; return 1; }
+	if [ -n "$tcp$udp" ]; then
+	  printf '80/443 端口已被占用，未停止或删除任何服务。\n%s\n%s\n' "$tcp" "$udp" >&2
+	  return 1
 	fi
 }
 
@@ -866,8 +854,8 @@ ldnmp_render_nginx_log_rotation() {
   local error_keep="$ldnmp_nginx_error_log_keep" error_size="$ldnmp_nginx_error_log_size_mb"
   local value
   for value in "$keep" "$size" "$error_keep" "$error_size" "$interval"; do
-    case "$value" in ''|*[!0-9]*|0|0*) echo "Nginx 日志轮转参数必须为不带前导零的正整数。"; return 1 ;; esac
-    [ "${#value}" -le 6 ] || { echo "Nginx 日志轮转参数过大。"; return 1; }
+    case "$value" in ''|*[!0-9]*|0|0*) echo "Nginx 日志轮转参数必须为不带前导零的正整数。" >&2; return 1 ;; esac
+    [ "${#value}" -le 6 ] || { echo "Nginx 日志轮转参数过大。" >&2; return 1; }
   done
   {
     printf '#!/bin/sh\nACCESS_KEEP=%s\nACCESS_SIZE_MB=%s\nERROR_KEEP=%s\nERROR_SIZE_MB=%s\nCHECK_SECONDS=%s\n' "$keep" "$size" "$error_keep" "$error_size" "$interval"
@@ -937,15 +925,19 @@ ldnmp_restore_nginx_log_rotation_on_entry() (
   ln -T -- "$staged" "$hook" 2>/dev/null || [[ -f $hook && ! -L $hook ]]
 )
 
-ldnmp_prepare_nginx_log_rotation() {
+ldnmp_prepare_nginx_log_rotation() (
   command -v python3 >/dev/null 2>&1 || install python3
   command -v python3 >/dev/null 2>&1 || return 1
-  mkdir -p /home/web//log/nginx-log /home/web/log/nginx || return 1
-  local hook=/home/web//log/nginx-log/nginx-logrotation.sh
-  ldnmp_render_nginx_log_rotation > "$hook" || return 1
-  chmod 0755 "$hook" || return 1
+  local root=/home/web dir=/home/web/log/nginx-log hook staged
+  hook=$dir/nginx-logrotation.sh
+  [[ ! -L $root && ! -L $root/log && ! -L $dir && ! -L $root/log/nginx && ! -L $hook && ! -L $root/docker-compose.yml ]] || return 1
+  [[ ! -e $hook || -f $hook ]] || return 1
+  mkdir -p -- "$dir" "$root/log/nginx" || return 1
+  staged=$(mktemp "$dir/.nginx-logrotation.XXXXXX") || return 1
+  trap 'rm -f -- "$staged"' EXIT
+  ldnmp_render_nginx_log_rotation > "$staged" && [ -s "$staged" ] && sh -n "$staged" && chmod 0755 "$staged" || return 1
   # Add a read-only entrypoint hook mount only; leave ports/images/other mounts intact.
-  python3 - /home/web/docker-compose.yml <<'PY'
+  python3 - "$root/docker-compose.yml" <<'PY' || return 1
 import pathlib, re, sys
 path = pathlib.Path(sys.argv[1])
 lines = path.read_text().splitlines(True)
@@ -954,7 +946,6 @@ if start is None:
     raise SystemExit('未找到标准 nginx Compose 服务，未添加轮转挂载。')
 end = next((i for i in range(start+1, len(lines)) if lines[i].strip() and not lines[i].lstrip().startswith('#') and len(lines[i])-len(lines[i].lstrip()) <= 2), len(lines))
 mount = '      - ./log/nginx-log/nginx-logrotation.sh:/docker-entrypoint.d/nginx-logrotation.sh:ro\n'
-block = lines[start:end]
 hook_target = ':/docker-entrypoint.d/nginx-logrotation.sh:'
 existing = [i for i in range(start+1, end) if hook_target in lines[i]]
 if existing:
@@ -972,7 +963,12 @@ if vol is None:
 lines.insert(vol+1, mount)
 path.write_text(''.join(lines))
 PY
-}
+  if [ -f "$hook" ] && cmp -s -- "$staged" "$hook"; then
+    chmod 0755 -- "$hook"
+  else
+    mv -fT -- "$staged" "$hook"
+  fi
+)
 
 ldnmp_generate_mysql_credentials() {
   local generated
@@ -987,7 +983,7 @@ print(token(28), token(8), token(18))') || return 1
 
 install_ldnmp_conf() {
   local required_mode="${1:-}"
-  if [ "$required_mode" = socket ]; then
+  case "$required_mode" in socket|nginx) ;; *) return 1 ;; esac
     (
       local stage candidate dbrootpasswd dbuse dbusepasswd file dir
       stage=$(mktemp -d /home/.kejilion-lnmp-install.XXXXXX) || return 1
@@ -1005,31 +1001,41 @@ install_ldnmp_conf() {
         ldnmp_apply_versions "$ldnmp_selected_mysql_version" "$ldnmp_selected_php_version" "$candidate" &&
         ldnmp_validate_socket_compose "$candidate" || return 1
       [ ! -L /home/web ] && [ ! -e /home/web/docker-compose.yml ] && [ ! -L /home/web/docker-compose.yml ] || return 1
-      for dir in html mysql certs conf.d stream.d redis log log/nginx letsencrypt; do
+      for dir in html mysql certs conf.d stream.d redis log log/nginx letsencrypt letsencrypt/.well-known letsencrypt/.well-known/acme-challenge; do
         [ ! -L "/home/web/$dir" ] || return 1
       done
-      (umask 022; mkdir -p /home/web/{html,mysql,certs,conf.d,stream.d,redis,log/nginx,letsencrypt}) || return 1
+      (umask 022; mkdir -p /home/web/{html,mysql,certs,conf.d,stream.d,redis,log/nginx,letsencrypt/.well-known/acme-challenge}) || return 1
       # Commit Compose last; it is the existing-install marker checked by the menu.
       for file in nginx.conf conf.d/default.conf certs/{default_server.key,default_server.crt,ticket12.key,ticket13.key}; do
         mv -fT -- "$stage/$file" "/home/web/$file" || return 1
       done
-      ln -T -- "$candidate" /home/web/docker-compose.yml
+      local pending="/home/web/.kejilion-install-$required_mode" marker="$stage/install-pending"
+      (set -o pipefail; sha256sum "$candidate" | cut -d ' ' -f 1 > "$marker") || return 1
+      ln -T -- "$marker" "$pending" || return 1
+      if ! ln -T -- "$candidate" /home/web/docker-compose.yml; then
+        rm -f -- "$pending"
+        return 1
+      fi
     )
-    return $?
-  fi
-  # 创建必要的目录和文件
-  cd /home && mkdir -p web/html web/mysql web/certs web/conf.d web/stream.d web/redis web/log/nginx web/letsencrypt || return 1
-  wget -O /home/web/nginx.conf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/nginx10.conf || return 1
-  wget -O /home/web/conf.d/default.conf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/default10.conf || return 1
-  default_server_ssl || return 1
+}
 
-  # 下载 docker-compose.yml 文件并进行替换
-  (umask 077; wget -O /home/web/docker-compose.yml ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/docker/main/LNMP-docker-compose-10.yml) || return 1
-  ldnmp_generate_mysql_credentials || return 1
+ldnmp_install_pending() {
+  local mode="$1" path="/home/web/.kejilion-install-$1" owner expected
+  [ -f "$path" ] && [ ! -L "$path" ] && [ ! -L /home/web/docker-compose.yml ] || return 1
+  owner=$(stat -c '%u:%a' -- "$path") || return 1
+  [ "$owner" = 0:600 ] && read -r expected < "$path" && [[ "$expected" =~ ^[[:xdigit:]]{64}$ ]] || return 1
+  local actual
+  actual=$(sha256sum /home/web/docker-compose.yml) || return 1
+  [ "${actual%% *}" = "$expected" ]
+}
 
-  # 在 docker-compose.yml 文件中进行替换
-  sed -Ei -e "s#^([[:blank:]]+MYSQL_ROOT_PASSWORD:[[:blank:]]*).*#\1$dbrootpasswd#" -e "s#^([[:blank:]]+MYSQL_USER:[[:blank:]]*).*#\1$dbuse#" -e "s#^([[:blank:]]+MYSQL_PASSWORD:[[:blank:]]*).*#\1$dbusepasswd#" /home/web/docker-compose.yml
-
+ldnmp_refresh_install_pending() {
+  local mode="$1" actual path
+  [ -n "$mode" ] || return 0
+  path="/home/web/.kejilion-install-$mode"
+  [ -f "$path" ] && [ ! -L "$path" ] || return 1
+  actual=$(sha256sum /home/web/docker-compose.yml) || return 1
+  printf '%s\n' "${actual%% *}" > "$path"
 }
 
 
@@ -1071,13 +1077,13 @@ ldnmp_validate_restore_socket() (
 import pathlib, sys, tarfile
 try:
     destination = pathlib.Path(sys.argv[2])
-    socket_files = {f'web/php-fpm-socket/{name}.conf' for name in ('php', 'php74')}
+    socket_files = {f'web/php-fpm/{name}.conf' for name in ('php', 'php74')}
     overrides = {}
     with tarfile.open(sys.argv[1], 'r|gz') as archive:
         found = None
         for member in archive:
             name = (member.name[2:] if member.name.startswith('./') else member.name).rstrip('/')
-            if name == 'web/php-fpm-socket' and not member.isdir():
+            if name == 'web/php-fpm' and not member.isdir():
                 raise ValueError('备份中的 PHP Socket 配置目录无效。')
             if name in socket_files:
                 if name in overrides or not member.isfile() or not 0 < member.size <= 65536:
@@ -1091,11 +1097,10 @@ try:
         if not found:
             raise ValueError('备份缺少 web/docker-compose.yml。')
     destination.write_bytes(found)
-    if overrides:
-        directory = destination.parent / 'php-fpm-socket'
-        directory.mkdir()
-        for name, data in overrides.items():
-            (directory / pathlib.PurePosixPath(name).name).write_bytes(data)
+    for name, data in overrides.items():
+        path = destination.parent.joinpath(*pathlib.PurePosixPath(name).parts[1:])
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(data)
 except (OSError, ValueError, tarfile.TarError) as exc:
     sys.exit(f'备份预检失败：{exc}')
 LDNMP_RESTORE_CHECK
@@ -1146,9 +1151,8 @@ import json, os, pathlib, re, subprocess, sys, tempfile
 compose = pathlib.Path(sys.argv[1]).absolute()
 root = pathlib.Path(sys.argv[2]).absolute()
 selected = sys.argv[3:]
-directory = root / 'php-fpm-socket'
+directory = root / 'php-fpm'
 target = '/usr/local/etc/php-fpm.d/zzz-unix-socket.conf'
-legacy = '/usr/local/etc/php-fpm.d/zzzz-local-socket.conf'
 command = ['docker', 'compose', '--project-directory', str(root), '-f']
 
 def model(file):
@@ -1186,26 +1190,24 @@ try:
             raise ValueError(f'{name} 缺少与 Nginx 共用的 Socket 卷。')
         for v in mounts:
             dest = v['target']
-            if dest in (target, legacy):
+            if dest == target:
                 if v['type'] != 'bind' or pathlib.Path(v['source']) != path or not v.get('read_only'):
                     raise ValueError(f'{name} 的 PHP Socket 配置挂载冲突。')
-            elif dest == '/usr/local/etc/php-fpm.d':
+            elif dest == '/usr/local/etc/php-fpm.d' or (
+                pathlib.PurePosixPath(dest).parent == pathlib.PurePosixPath(target).parent
+                and pathlib.PurePosixPath(dest).match('*socket*.conf')
+            ):
                 raise ValueError(f'{name} 有其他 PHP-FPM 配置覆盖挂载，请先处理冲突。')
         start = next(i for i, line in enumerate(lines) if line.rstrip() == '  ' + name + ':')
         end = next((i for i in range(start+1, len(lines)) if lines[i].strip() and not lines[i].lstrip().startswith('#') and len(lines[i])-len(lines[i].lstrip()) <= 2), len(lines))
         insert = next(i for i in range(start+1, end) if lines[i].rstrip() == '    volumes:') + 1
-        prefix = f'      - ./php-fpm-socket/{name}.conf:'
+        prefix = f'      - ./php-fpm/{name}.conf:'
         newline = '\r\n' if lines[insert-1].endswith('\r\n') else '\n'
-        relevant = [i for i in range(insert, end) if lines[i].rstrip() in (prefix + target + ':ro', prefix + legacy + ':ro')]
-        if len(relevant) != sum(v['target'] in (target, legacy) for v in mounts):
+        relevant = [i for i in range(insert, end) if lines[i].rstrip() == prefix + target + ':ro']
+        if len(relevant) != sum(v['target'] == target for v in mounts):
             raise ValueError(f'{name} 的挂载格式非标准或重复，未修改。')
-        new_line = prefix + target + ':ro' + newline
-        if relevant:
-            lines[relevant[0]] = new_line
-            for i in reversed(relevant[1:]):
-                del lines[i]
-        else:
-            lines.insert(insert, new_line)
+        if not relevant:
+            lines.insert(insert, prefix + target + ':ro' + newline)
 
     directory.mkdir(mode=0o755, exist_ok=True)
     for path, expected in files.values():
@@ -1233,7 +1235,7 @@ try:
                 if name not in selected and result[name] != service:
                     raise ValueError(f'{name} 不应被本次 PHP Socket 配置修改。')
             for name, (path, _) in files.items():
-                mounts = [v for v in result[name].get('volumes', []) if v['target'] in (target, legacy)]
+                mounts = [v for v in result[name].get('volumes', []) if v['target'] == target]
                 if len(mounts) != 1 or mounts[0]['target'] != target or mounts[0]['source'] != str(path) or not mounts[0].get('read_only'):
                     raise ValueError(f'{name} 的新 Socket 配置挂载未通过校验。')
             if compose.read_bytes() != original:
@@ -1245,18 +1247,6 @@ try:
 except (OSError, ValueError, KeyError, StopIteration, subprocess.CalledProcessError) as exc:
     sys.exit(f'PHP Socket 配置准备失败：{exc or "未找到标准服务或 volumes 列表"}')
 LDNMP_FPM_SOCKET
-}
-
-ldnmp_check_php_socket_image() {
-  local image="$1" service="$2" root="$3" output
-  output=$(docker run --rm --pull never --network none \
-    --mount "type=bind,src=$root/php-fpm-socket/$service.conf,dst=/usr/local/etc/php-fpm.d/zzz-unix-socket.conf,readonly" \
-    --entrypoint php-fpm "$image" -tt 2>&1) &&
-    grep -Eq "[[:blank:]]listen = /run/$service/php-fpm\.sock$" <<< "$output" &&
-    ! grep -E '[[:blank:]]listen = ' <<< "$output" | grep -Ev "[[:blank:]]listen = /run/$service/php-fpm\.sock$" >/dev/null || {
-      echo "$service 镜像没有按预期监听共享 Socket，未切换。" >&2
-      return 1
-    }
 }
 
 ldnmp_wait_php_socket() {
@@ -1281,11 +1271,13 @@ ldnmp_convert_site_fastcgi() {
 }
 
 install_ldnmp() {
-  local service
+  local service pending="${1:-}"
 	  ldnmp_validate_socket_compose /home/web/docker-compose.yml || return 1
 	  ldnmp_prepare_php_socket_binds /home/web/docker-compose.yml /home/web php php74 || return 1
+	  ldnmp_refresh_install_pending "$pending" || return 1
 	  check_swap
 	  ldnmp_prepare_nginx_log_rotation || { echo "Nginx 日志轮转配置失败，已停止安装。"; return 1; }
+	  ldnmp_refresh_install_pending "$pending" || return 1
 	  cd /home/web || return 1
 	  docker compose up -d php php74 redis || return 1
 	  for service in php php74; do
@@ -1417,13 +1409,15 @@ install_ldnmp() {
 	    else
 	      ldnmp_apply_ioncube "$service" || { echo "LDNMP 的 $service/ionCube 配置失败，未确认安装完成。"; return 1; }
 	    fi
-	    docker exec "$service" php -r 'exit(extension_loaded("pdo_mysql") && extension_loaded("redis") ? 0 : 1);' ||
-	      { echo "$service 缺少 MySQL 或 Redis 扩展，未确认安装完成。"; return 1; }
+	    docker exec "$service" php -r 'foreach (["imagick","mysqli","pdo_mysql","gd","intl","zip","exif","bcmath","Zend OPcache","redis"] as $m) { if (!extension_loaded($m)) { fwrite(STDERR,"Missing extension: $m\n"); exit(1); } }' ||
+	      { echo "$service 缺少必要扩展，未确认安装完成。"; return 1; }
 	    ldnmp_wait_php_socket "$service" "$service" || return 1
 	    docker exec -u nginx nginx test -S "/run/$service/php-fpm.sock" &&
 	      docker exec -u nginx nginx test -w "/run/$service/php-fpm.sock" || return 1
 	  done
 	  docker exec nginx nginx -t || return 1
+	  ldnmp_update_readiness mysql && ldnmp_update_readiness redis || return 1
+	  [ -z "$pending" ] || rm -f -- "/home/web/.kejilion-install-$pending" || return 1
 	  clear
 	  echo "LDNMP环境安装完毕"
 	  echo "------------------------"
@@ -1545,29 +1539,59 @@ install_certbot() {
 }
 
 
-install_ssltls() {
-	  docker stop nginx > /dev/null 2>&1
-	  iptables_open > /dev/null 2>&1
-	  cd ~
+install_ssltls() (
+  umask 077
+  local domain="${yuming:-}" certs=/home/web/certs runner=/home/web/auto_cert_renewal.sh
+  local cert key status stage= was_running=n certbot_version min_version oldest
+  [[ "$domain" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ && ${#domain} -le 253 ]] || { echo '域名格式无效。' >&2; return 1; }
+  cert="$certs/${domain}_cert.pem"; key="$certs/${domain}_key.pem"
+  if [[ -e $cert || -e $key || -L $cert || -L $key ]]; then
+    [[ -f $cert && ! -L $cert && -f $key && ! -L $key ]] || { echo '现有站点证书与私钥不完整或不是普通文件，未改动。' >&2; return 1; }
+    ldnmp_cert_runner_valid "$runner" && [ "$(stat -c '%u:%g:%a' -- "$runner")" = 0:0:700 ] || { echo '续签脚本不可用，请先检查菜单 10 的续签提示。' >&2; return 1; }
+    "$runner" "$domain" --deploy
+    return $?
+  fi
 
-	  yes | certbot delete --cert-name $yuming > /dev/null 2>&1
-
-	  certbot_version=$(certbot --version 2>&1 | grep -oP "\d+\.\d+\.\d+")
-
-	  version_ge() {
-		  [ "$(printf '%s\n' "$1" "$2" | sort -V | head -n1)" != "$1" ]
-	  }
-
-	  if version_ge "$certbot_version" "1.17.0"; then
-		  certbot certonly --standalone -d $yuming --email your@email.com --agree-tos --no-eff-email --force-renewal --key-type ecdsa
-	  else
-		  certbot certonly --standalone -d $yuming --email your@email.com --agree-tos --no-eff-email --force-renewal
-	  fi
-
-	  cp /etc/letsencrypt/live/$yuming/fullchain.pem /home/web/certs/${yuming}_cert.pem > /dev/null 2>&1
-	  cp /etc/letsencrypt/live/$yuming/privkey.pem /home/web/certs/${yuming}_key.pem > /dev/null 2>&1
-	  docker start nginx > /dev/null 2>&1
-}
+  # A new site may not have an HTTP validation vhost yet; retain standalone only here.
+  [[ -d $certs && ! -L $certs ]] || return 1
+  command -v certbot >/dev/null && command -v openssl >/dev/null || return 1
+  exec 9>/run/kejilion-cert-renewal.lock && flock -n 9 || return 1
+  status=$(docker inspect --type container --format '{{.State.Running}}' nginx) || return 1
+  stage=$(mktemp -d "$certs/.cert-first.XXXXXX") || return 1
+  ldnmp_first_cert_cleanup() {
+    local rc=$?
+    if [ "$was_running" = y ]; then docker start nginx >/dev/null || { echo '无法恢复 Nginx，请立即检查。' >&2; rc=1; }; fi
+    rm -rf -- "$stage"
+    return "$rc"
+  }
+  trap ldnmp_first_cert_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  local -a args=(certonly --standalone --non-interactive -d "$domain" --cert-name "$domain" --agree-tos --force-renewal)
+  if [ -n "${CERTBOT_EMAIL:-}" ]; then args+=(--email "$CERTBOT_EMAIL"); else args+=(--register-unsafely-without-email); fi
+  certbot_version=$(certbot --version 2>&1) || return 1
+  [[ "$certbot_version" =~ ([0-9]+\.[0-9]+\.[0-9]+) ]] || return 1
+  certbot_version=${BASH_REMATCH[1]}; min_version=1.17.0
+  oldest=$(printf '%s\n' "$certbot_version" "$min_version" | sort -V | head -n1) || return 1
+  [ "$oldest" != "$min_version" ] || args+=(--key-type ecdsa)
+  if [ "$status" = true ]; then
+    was_running=y
+    docker stop nginx >/dev/null || return 1
+  fi
+  iptables_open >/dev/null 2>&1
+  certbot "${args[@]}" || return 1
+  command install -m 0644 -- "/etc/letsencrypt/live/$domain/fullchain.pem" "$stage/cert" &&
+    command install -m 0600 -- "/etc/letsencrypt/live/$domain/privkey.pem" "$stage/key" &&
+    openssl x509 -in "$stage/cert" -noout -checkend 0 &&
+    [ "$(LC_ALL=C openssl x509 -in "$stage/cert" -noout -checkhost "$domain")" = "Hostname $domain does match certificate" ] &&
+    openssl x509 -in "$stage/cert" -noout -pubkey > "$stage/cert.pub" &&
+    openssl pkey -in "$stage/key" -pubout > "$stage/key.pub" &&
+    cmp -s -- "$stage/cert.pub" "$stage/key.pub" || return 1
+  ln -T -- "$stage/cert" "$cert" || return 1
+  if ! ln -T -- "$stage/key" "$key"; then [ ! "$stage/cert" -ef "$cert" ] || rm -f -- "$cert"; return 1; fi
+  if [ "$was_running" = y ]; then docker start nginx >/dev/null || return 1; was_running=n; fi
+)
 
 
 
@@ -1592,7 +1616,7 @@ add_ssl() {
 
 add_yuming
 install_certbot
-install_ssltls
+install_ssltls || { echo '证书签发或部署未完成。' >&2; return 1; }
 certs_status
 install_ssltls_text
 ssl_ps
@@ -1863,73 +1887,56 @@ restart_ldnmp() {
 
 }
 
-nginx_upgrade() {
-
-  ldnmp_pods="nginx"
-  cd /home/web/ || return 1
-
-  if [ ! -f /home/web/docker-compose.yml ]; then
-    echo "错误：未找到 /home/web/docker-compose.yml，无法更新 nginx。"
-    return 1
-  fi
-
-  ldnmp_prepare_nginx_log_rotation || { echo "Nginx 日志轮转配置失败，未重建容器。"; return 1; }
-  echo "正在更新 nginx 镜像并重建容器..."
-  docker rm -f $ldnmp_pods > /dev/null 2>&1
-
-  local old_images
-  old_images=$(docker images --filter=reference="$ldnmp_pods*" -q | sort -u)
-  if [ -n "$old_images" ]; then
-    echo "$old_images" | xargs -r docker rmi > /dev/null 2>&1 || true
-  fi
-
-  if ! docker compose up -d --pull always --force-recreate $ldnmp_pods; then
-    echo "错误：nginx 容器重建失败。请检查上面的 Docker 输出。"
-    return 1
-  fi
-
-  # 如果 nginx 配置里反代了其它 Docker 容器，重建 nginx 后会丢失手动连接的外部网络。
-  # 自动把 nginx 重新加入这些后端容器所在的网络，避免出现：host not found in upstream "xxx"。
-  local backend_hosts backend_host backend_networks backend_network
-  backend_hosts=$(grep -RhoP 'proxy_pass\s+https?://\K[A-Za-z0-9_.-]+' /home/web/conf.d/*.conf 2>/dev/null | sort -u)
-  for backend_host in $backend_hosts; do
-    if docker inspect "$backend_host" > /dev/null 2>&1; then
-      backend_networks=$(docker inspect "$backend_host" --format '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' 2>/dev/null)
-      for backend_network in $backend_networks; do
-        docker network connect "$backend_network" $ldnmp_pods > /dev/null 2>&1 || true
-      done
+ldnmp_install_entry() (
+  local mode="$1" existing image
+  case "$mode" in socket|nginx) ;; *) return 1 ;; esac
+  exec 8>/run/kejilion-ldnmp-update.lock || return 1
+  flock -n 8 || { echo '已有 LDNMP 安装或更新正在进行。'; return 1; }
+  [ ! -L /home/web ] && [ ! -L /home/web/docker-compose.yml ] || return 1
+  if command -v docker >/dev/null; then existing=$(docker container ls -a --format '{{.Names}}') || return 1; fi
+  if ldnmp_install_pending "$mode"; then
+    if [ "$mode" = nginx ] && grep -Eq '^(mysql|redis|php|php74)$' <<< "$existing"; then
+      echo '检测到完整环境组件，未继续仅安装 Nginx。'; return 1
     fi
-  done
-
-  docker exec $ldnmp_pods chmod -R 777 /var/www/html || true
-  docker exec $ldnmp_pods mkdir -p /var/cache/nginx/proxy || true
-  docker exec $ldnmp_pods chmod 777 /var/cache/nginx/proxy || true
-
-  local nginx_test_output
-  if ! nginx_test_output=$(docker exec $ldnmp_pods nginx -t 2>&1); then
-    echo "$nginx_test_output"
-    echo "错误：nginx 配置检测失败，请检查 /home/web/nginx.conf 和 /home/web/conf.d/*.conf。"
-    return 1
+    echo '继续未完成的安装，保留现有配置和数据库凭据。'
+    if [ "$mode" = socket ]; then ldnmp_select_ioncube || return 1; fi
+  else
+    if [ -e /home/web/docker-compose.yml ] || grep -Eq '^(nginx|mysql|redis|php|php74)$' <<< "$existing"; then
+      echo '已有 LDNMP 配置或容器，未覆盖；更新请使用 10 → 37。'; return 1
+    fi
+    check_port || return 1
+    install_dependency && install_docker && install_certbot || return 1
+    existing=$(docker container ls -a --format '{{.Names}}') || return 1
+    if grep -Eq '^(nginx|mysql|redis|php|php74)$' <<< "$existing"; then return 1; fi
+    if [ "$mode" = socket ]; then ldnmp_select_versions || return 1; fi
+    install_ldnmp_conf "$mode" || return 1
   fi
-
-  echo "nginx 配置检测通过。"
-  docker restart $ldnmp_pods > /dev/null 2>&1
-
-}
+  if [ "$mode" = socket ]; then install_ldnmp socket; return $?; fi
+  local -a dc=(docker compose --project-directory /home/web -f /home/web/docker-compose.yml)
+  ldnmp_prepare_nginx_log_rotation && ldnmp_refresh_install_pending nginx || return 1
+  "${dc[@]}" pull --policy always nginx || return 1
+  image=$("${dc[@]}" config --images nginx) || return 1
+  [ -n "$image" ] || return 1
+  "${dc[@]}" run --rm --no-deps -T --pull never --entrypoint nginx nginx -t || return 1
+  "${dc[@]}" up -d --no-deps --no-build --pull never nginx || return 1
+  ldnmp_update_readiness nginx && docker exec nginx nginx -v || return 1
+  rm -f -- /home/web/.kejilion-install-nginx
+)
 
 ldnmp_stage_php_image() {
-  local service="$1" base="$2" ioncube="$3" dir="$4/php-build" key tag
+  local service="$1" base="$2" ioncube="$3" dir="$4/php-build" key tag base_id
   local installer_sha=2e3ad5215ea3598b74a76182d5f716a564238c79a50e936eb88ba97f885b6450
-  key=$(docker image inspect "$base" --format '{{.Id}}') || return 1
-  key=$(printf '%s\n' "$base" "$key" "$ioncube" "$installer_sha" 'ldnmp-php-v1' | sha256sum) || return 1
+  base_id=$(docker image inspect "$base" --format '{{.Id}}') || return 1
+  [ "$base_id" = "${5:-$base_id}" ] || return 1
+  key=$(printf '%s\n' "$base" "$base_id" "$ioncube" "$installer_sha" 'ldnmp-php-v1' | sha256sum) || return 1
   tag="kejilion-ldnmp/$service:${key:0:32}"
   if ! docker image inspect "$tag" >/dev/null 2>&1; then
     mkdir -p -- "$dir" || return 1
     if [ ! -f "$dir/install-php-extensions" ]; then
       curl -fsSL --connect-timeout 8 --max-time 60 -o "$dir/install-php-extensions" \
         https://raw.githubusercontent.com/mlocati/docker-php-extension-installer/2.13.4/install-php-extensions || return 1
-      printf '%s  %s\n' "$installer_sha" "$dir/install-php-extensions" | sha256sum -c --status || return 1
     fi
+    printf '%s  %s\n' "$installer_sha" "$dir/install-php-extensions" | sha256sum -c --status || return 1
     printf '正在预编译 %s 扩展，旧容器继续运行。\n' "$service" >&2
     docker build --pull=false --progress=plain --build-arg "PHP_BASE=$base" --build-arg "IONCUBE=$ioncube" \
       -t "$tag" -f - "$dir" >&2 <<'LDNMP_PHP_BUILD' || return 1
@@ -1950,6 +1957,7 @@ RUN set -eu; \
       'max_execution_time=1200' 'max_input_time=600' 'max_input_vars=3000' > "$PHP_INI_DIR/conf.d/zz-kejilion.ini"
 LDNMP_PHP_BUILD
   fi
+  [ "$(docker image inspect "$base" --format '{{.Id}}')" = "$base_id" ] || return 1
   docker run --rm --pull never --network none --entrypoint sh "$tag" -ec '
     php-fpm -t
     php -r '\''foreach (["imagick","mysqli","pdo_mysql","gd","intl","zip","exif","bcmath","Zend OPcache","redis"] as $m) { if (!extension_loaded($m)) { fwrite(STDERR,"Missing extension: $m\n"); exit(1); } } exit(extension_loaded("ionCube Loader") === ($argv[1] === "y") ? 0 : 1);'\'' "$1"
@@ -1964,6 +1972,84 @@ LDNMP_PHP_BUILD
   ' sh "$ioncube" >&2 || return 1
   printf '%s\n' "$tag"
 }
+
+ldnmp_php_update_modules() {
+  docker exec "$1" php -r 'foreach (["imagick","mysqli","pdo_mysql","gd","intl","zip","exif","bcmath","Zend OPcache","redis"] as $m) { if (!extension_loaded($m)) { fwrite(STDERR,"Missing extension: $m\n"); exit(1); } } exit(extension_loaded("ionCube Loader") === ($argv[1] === "y") ? 0 : 1);' "$2"
+}
+
+ldnmp_stage_php_runtime() (
+  local service="$1" base="$2" built="$3" ioncube="$4" work="$5" socket_root="$6" network_mode="$7" old="${8:-}" stock= prepared= i path
+  trap 'for id in "$stock" "$prepared"; do [ -z "$id" ] || docker rm -f "$id" >/dev/null 2>&1 || :; done; rm -f -- "$work/$service.stock" "$work/$service.built"' EXIT
+  local -a mounts=()
+  if [ "$network_mode" = host ]; then
+    mounts=(--tmpfs "/run/$service" --mount "type=bind,src=$socket_root/php-fpm/$service.conf,dst=/usr/local/etc/php-fpm.d/zzz-unix-socket.conf,readonly")
+  fi
+  stock=$(docker create --pull never --network none "${mounts[@]}" "$base") || return 1
+  prepared=$(docker create --pull never --network none "$built") || return 1
+  docker export "$stock" > "$work/$service.stock" && docker export "$prepared" > "$work/$service.built" || return 1
+  local -a tune=()
+  if [ -n "$old" ]; then
+    docker exec "$old" true || return 1
+    for path in /usr/local/etc/php/php.ini /usr/local/etc/php/conf.d/optimized_php.ini /usr/local/etc/php-fpm.d/www.conf; do
+      if docker exec "$old" test -f "$path"; then
+        docker exec "$old" test ! -L "$path" || return 1
+        docker cp "$old:$path" "$work/$service.${path##*/}" || return 1
+        tune+=("$path" "$work/$service.${path##*/}")
+      fi
+    done
+  fi
+  python3 - "$work/$service.stock" "$work/$service.built" "$work/$service.runtime.tar" "${tune[@]}" <<'LDNMP_PHP_RUNTIME' || return 1
+import copy, hashlib, pathlib, sys, tarfile
+
+def signature(archive, member):
+    h = hashlib.sha256()
+    if member.isfile():
+        with archive.extractfile(member) as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b''):
+                h.update(block)
+    return member.type, member.linkname, member.mode, member.uid, member.gid, h.digest()
+
+with tarfile.open(sys.argv[1]) as stock, tarfile.open(sys.argv[2]) as built, tarfile.open(sys.argv[3], 'w') as out:
+    original = {m.name: m for m in stock}
+    for member in built:
+        name = member.name
+        if not name.startswith(('lib/', 'usr/lib/', 'usr/local/lib/php/extensions/', 'usr/local/etc/php/conf.d/')):
+            continue
+        if not (member.isfile() or member.issym() or member.islnk()):
+            continue
+        if pathlib.PurePosixPath(name).is_absolute() or '..' in pathlib.PurePosixPath(name).parts:
+            raise SystemExit('Invalid PHP runtime path')
+        previous = original.get(name)
+        if previous is not None and signature(stock, previous) == signature(built, member):
+            continue
+        if name == 'usr/local/etc/php/conf.d/zz-kejilion.ini':
+            member = copy.copy(member)
+            member.name = 'usr/local/etc/php/conf.d/10-kejilion-defaults.ini'
+            out.addfile(member, built.extractfile(built.getmember(name)))
+            continue
+        if member.islnk():
+            target = built.getmember(member.linkname)
+            link = copy.copy(member)
+            link.type, link.linkname, link.size = tarfile.REGTYPE, '', target.size
+            out.addfile(link, built.extractfile(member))
+        else:
+            out.addfile(member, built.extractfile(member) if member.isfile() else None)
+    for name, file in zip(sys.argv[4::2], sys.argv[5::2]):
+        if not pathlib.Path(file).is_file() or pathlib.Path(file).is_symlink():
+            raise SystemExit('Invalid PHP tuning file')
+        out.add(file, arcname=name.lstrip('/'), recursive=False)
+LDNMP_PHP_RUNTIME
+  docker cp -a - "$stock:/" < "$work/$service.runtime.tar" && docker start "$stock" >/dev/null || return 1
+  ldnmp_php_update_modules "$stock" "$ioncube" && docker exec "$stock" php-fpm -t || return 1
+  for i in 1 2 3 4 5; do
+    if docker exec "$stock" php -r 'exit(@stream_socket_client($argv[1],$n,$e,1)?0:1);' \
+      "$([ "$network_mode" = host ] && printf 'unix:///run/%s/php-fpm.sock' "$service" || printf 'tcp://127.0.0.1:9000')"; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+)
 
 ldnmp_update_readiness() {
   local service="$1" i reply
@@ -1987,6 +2073,8 @@ ldnmp_update_readiness() {
         docker exec "$service" php -r 'exit(@fsockopen("127.0.0.1",9000,$e,$m,1) ? 0 : 1);' >/dev/null 2>&1 && return 0 ;;
       nginx)
         docker exec nginx sh -ec 'test -s /var/run/nginx.pid && kill -0 "$(cat /var/run/nginx.pid)" && nginx -t' >/dev/null 2>&1 && return 0 ;;
+      phpmyadmin)
+        ldnmp_phpmyadmin_http "$service" && return 0 ;;
     esac
     sleep 2
   done
@@ -2040,7 +2128,7 @@ LDNMP_NGINX_CHECK
 
 ldnmp_update_restore_service() {
   local service="$1" previous_image="$2" live="$3" work="$4" previous_container="$5" current previous_ref rollback_ref suffix
-  case "$service" in nginx|php|php74) ;; *) return 1 ;; esac
+  case "$service" in nginx|php|php74|phpmyadmin) ;; *) return 1 ;; esac
   cmp -s -- "$live" "$work/original" || return 1
   previous_ref=$(set -o pipefail; docker compose --project-directory "${live%/*}" -f "$work/before-service.yml" config --format json |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["services"][sys.argv[1]]["image"])' "$service") || return 1
@@ -2052,7 +2140,7 @@ ldnmp_update_restore_service() {
       php:*|php74:*)
         suffix=$(docker image inspect --format '{{index .Config.Labels "org.kejilion.ldnmp.php-base"}}' "$previous_image") || return 1
         suffix="${suffix#php:}" ;;
-      *) suffix=nginx ;;
+      *) suffix="$service" ;;
     esac
     [[ "$suffix" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
     rollback_ref="kejilion-rollback/$service:$suffix-${previous_image#sha256:}"
@@ -2076,11 +2164,19 @@ ldnmp_update_restore_service() {
 }
 
 ldnmp_update_switch_service() {
-  local service="$1" image_id="$2" candidate="$3" project_dir="${4:-${3%/*}}"
-  docker compose --project-directory "$project_dir" -f "$candidate" \
-    up -d --no-deps --no-build --pull never --force-recreate "$service" &&
-    [ "$(docker inspect --type container --format '{{.Image}}' "$service")" = "$image_id" ] &&
-    ldnmp_update_readiness "$service" || return 1
+  local service="$1" image_id="$2" candidate="$3" project_dir="${4:-${3%/*}}" runtime="${5:-}" ioncube="${6:-n}"
+  local -a compose=(docker compose --project-directory "$project_dir" -f "$candidate")
+  case "$service" in
+    php|php74)
+      [ -s "$runtime" ] || return 1
+      "${compose[@]}" up --no-start --no-deps --no-build --pull never --force-recreate "$service" &&
+        [ "$(docker inspect --type container --format '{{.Image}}' "$service")" = "$image_id" ] &&
+        docker cp -a - "$service:/" < "$runtime" && docker start "$service" >/dev/null &&
+        ldnmp_php_update_modules "$service" "$ioncube" || return 1 ;;
+    *) "${compose[@]}" up -d --no-deps --no-build --pull never --force-recreate "$service" || return 1 ;;
+  esac
+  [ "$(docker inspect --type container --format '{{.Image}}' "$service")" = "$image_id" ] || return 1
+  ldnmp_update_readiness "$service" || return 1
   if [ "$service" = redis ]; then
     [ "$(docker exec redis redis-cli CONFIG SET maxmemory 512mb)" = OK ] &&
       [ "$(docker exec redis redis-cli CONFIG SET maxmemory-policy allkeys-lru)" = OK ] || return 1
@@ -2102,15 +2198,9 @@ ldnmp_update_can_skip_recreate() {
 }
 
 ldnmp_select_update_php74_version() {
-  local current entered
-  current=$(docker exec php74 php -n -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;' 2>/dev/null) || current=
-  if [[ "$current" =~ ^[0-9]{1,2}\.[0-9]{1,2}$ ]]; then
-    read -e -r -p "请输入第二套 PHP 版本（服务名 php74，回车保留当前版本 $current）：" entered || return 1
-    entered=${entered:-$current}
-  else
-    read -e -r -p '无法读取当前第二套 PHP 版本，请手动输入版本（如 8.2，回车取消）：' entered || return 1
-    [ -n "$entered" ] || return 1
-  fi
+  local entered
+  read -e -r -p "请输入第二套 PHP 版本（服务名 php74，回车默认 $ldnmp_default_php74_version）：" entered || return 1
+  entered=${entered:-$ldnmp_default_php74_version}
   [[ "$entered" =~ ^[0-9]{1,2}\.[0-9]{1,2}$ ]] || { echo '第二套 PHP 版本格式无效，请填写主次版本，例如 8.2。'; return 1; }
   ldnmp_update_php74_version=$entered
 }
@@ -2118,9 +2208,10 @@ ldnmp_select_update_php74_version() {
 ldnmp_update_prepared() (
   local choice="$1" mysql_version="${2:-}" php_version="${3:-}" ioncube="${4:-n}" mode="${5:-switch}"
   local php74_version="${6:-}" php74_ioncube="${7:-$ioncube}"
-  local live=/home/web/docker-compose.yml work candidate model service base tag old_version new_version services changes service_ioncube nginx_mode
+  local live=/home/web/docker-compose.yml work candidate model service base tag old_version new_version services changes service_ioncube nginx_mode preflight_php_tag
   local -a targets=() php_targets=() dc=(docker compose --project-directory /home/web -f "$live")
   local -A prepared_ids=() old_ids=() prepared_tags=() running_images=() php_snapshots=()
+  local active_service= active_rollback= active_ready=n
   [ "$EUID" -eq 0 ] && [ -s "$live" ] && [ ! -L "$live" ] && [ ! -L /home/web ] || return 1
   case "$mysql_version" in ''|latest) ;; *[!0-9.]*|.*|*.) echo 'MySQL 版本格式错误。'; return 1;; esac
   case "$php_version" in '') ;; *[!0-9.]*|.*|*.) echo 'PHP 版本格式错误。'; return 1;; esac
@@ -2139,8 +2230,25 @@ ldnmp_update_prepared() (
   fi
   (umask 077; mkdir -- "$work") || return 1
   trap 'for snapshot in "${php_snapshots[@]}"; do docker image rm "$snapshot" >/dev/null 2>&1 || :; done; rm -rf -- "$work"' EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
+  ldnmp_interrupt_update() {
+    local status="$1"
+    trap '' INT TERM
+    case "$active_service" in
+      nginx|php|php74)
+        if [ "$active_ready" = y ] && cmp -s -- "$live" "$work/switch.yml"; then
+          echo "$active_service 已通过运行检查，未继续更新其他服务。" >&2
+        elif ldnmp_update_restore_service "$active_service" "$active_rollback" "$live" "$work" "${old_ids[$active_service]}"; then
+          unset 'php_snapshots[$active_service]'
+        else
+          unset 'php_snapshots[$active_service]'
+          echo "$active_service 中断后恢复未确认，保留恢复镜像 $active_rollback。" >&2
+        fi ;;
+      mysql|redis) echo "$active_service 切换中断，未尝试自动降级；请检查容器和数据。" >&2 ;;
+    esac
+    exit "$status"
+  }
+  trap 'ldnmp_interrupt_update 130' INT
+  trap 'ldnmp_interrupt_update 143' TERM
   candidate="$work/compose.yml"; model="$work/model.json"
   cp -p -- "$live" "$work/original" && cp -p -- "$live" "$candidate" || return 1
   local -a trial=(docker compose --project-directory /home/web -f "$candidate")
@@ -2165,7 +2273,6 @@ ldnmp_update_prepared() (
     [[ " ${php_targets[*]} " == *' php74 '* ]] || return 1
     ldnmp_compose_set_image php74 "php:$php74_version-fpm-alpine" "$candidate" || return 1
   fi
-  case "$choice" in all) ldnmp_compose_set_image nginx nginx:alpine "$candidate" && ldnmp_compose_set_image redis redis:alpine "$candidate" || return 1;; esac
   if [ "$choice" = nginx ] && grep -Eq '^[[:blank:]]*image:[[:blank:]]+kejilion-rollback/nginx:' "$candidate"; then
     ldnmp_compose_set_image nginx nginx:alpine "$candidate" || return 1
   fi
@@ -2187,6 +2294,15 @@ if s.get('container_name') != name or set(n) != expected:
 if name in ('mysql','redis') and (s.get('command') or s.get('entrypoint') or
        any(v['target'] != ('/var/lib/mysql' if name == 'mysql' else '/data') for v in s.get('volumes',[]))):
     sys.exit(f'{name} 有自定义启动参数或挂载；需要单独预检，未切换。')
+if name in ('php','php74'):
+    runtime = ('/lib', '/usr/lib', '/usr/local/lib/php/extensions', '/usr/local/etc/php/conf.d')
+    runtime += ('/usr/local/etc/php/php.ini', '/usr/local/etc/php-fpm.d/www.conf')
+    destinations = [v['target'] for v in s.get('volumes',[])] + [v.split(':',1)[0] for v in (s.get('tmpfs') or [])]
+    if s.get('command') or s.get('entrypoint') or s.get('read_only') or any(
+        t.rstrip('/') == r or t.startswith(r+'/') or r.startswith(t.rstrip('/')+'/')
+        for t in destinations for r in runtime
+    ):
+        sys.exit(f'{name} 的自定义启动参数、只读根目录或挂载与扩展成品冲突；未切换。')
 LDNMP_NETWORK_CHECK
   done
 
@@ -2207,6 +2323,7 @@ LDNMP_NETWORK_CHECK
   "${trial[@]}" config --format json > "$model" || return 1
   for service in "${targets[@]}"; do
     tag=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][sys.argv[2]]["image"])' "$model" "$service") || return 1
+    prepared_ids[$service]=$(docker image inspect "$tag" --format '{{.Id}}') || return 1
     case "$service" in
       mysql)
         old_version=$(docker exec mysql mysqld --version) || return 1
@@ -2238,13 +2355,12 @@ LDNMP_MYSQL_CHECK
       php|php74)
         service_ioncube="$ioncube"
         [ "$service" != php74 ] || service_ioncube="$php74_ioncube"
-        tag=$(ldnmp_stage_php_image "$service" "$tag" "$service_ioncube" "$work") || return 1
-        if [ "$nginx_mode" = host ]; then
-          ldnmp_check_php_socket_image "$tag" "$service" "${live%/*}" || return 1
-        fi
-        ldnmp_compose_set_image "$service" "$tag" "$candidate" || return 1 ;;
+        if ! ldnmp_update_can_skip_recreate "$service" "${prepared_ids[$service]}" "${old_ids[$service]}" "$candidate" "${live%/*}" ||
+           ! ldnmp_php_update_modules "$service" "$service_ioncube"; then
+          preflight_php_tag=$(ldnmp_stage_php_image "$service" "$tag" "$service_ioncube" "$work" "${prepared_ids[$service]}") || return 1
+          ldnmp_stage_php_runtime "$service" "${prepared_ids[$service]}" "$preflight_php_tag" "$service_ioncube" "$work" "${live%/*}" "$nginx_mode" "${old_ids[$service]}" || return 1
+        fi ;;
     esac
-    prepared_ids[$service]=$(docker image inspect "$tag" --format '{{.Id}}') || return 1
     prepared_tags[$service]="$tag"
   done
   # The staged manifest contains credentials. Keep it inside the private workspace.
@@ -2262,7 +2378,7 @@ LDNMP_MYSQL_CHECK
     echo '预检通过；未切换任何生产容器。'
     return 0
   fi
-  echo '预检通过，开始切换有变化的组件；此阶段不再下载或编译。'
+  echo '预检通过，只切换有变化的组件。切换阶段不下载、不编译，PHP 使用已验证的扩展成品。'
   # Apply independently so a failed service does not rewrite the remaining service definitions.
   for service in "${targets[@]}"; do
     if ! cmp -s -- "$live" "$work/original"; then
@@ -2272,12 +2388,7 @@ LDNMP_MYSQL_CHECK
     cp -p -- "$live" "$work/switch.yml" &&
       ldnmp_compose_set_image "$service" "${prepared_tags[$service]}" "$work/switch.yml" || return 1
     case "$service" in php|php74) ldnmp_prepare_php_socket_binds "$work/switch.yml" "${live%/*}" "$service" || return 1 ;; esac
-    if ldnmp_update_can_skip_recreate "$service" "${prepared_ids[$service]}" "${old_ids[$service]}" "$work/switch.yml" /home/web; then
-      if [ "$service" = redis ]; then
-        [ "$(docker exec redis redis-cli CONFIG SET maxmemory 512mb)" = OK ] &&
-        [ "$(docker exec redis redis-cli CONFIG SET maxmemory-policy allkeys-lru)" = OK ] || return 1
-      fi
-      cp -p -- "$work/switch.yml" "$work/original" && mv -fT -- "$work/switch.yml" "$live" || return 1
+    if [ ! -e "$work/$service.runtime.tar" ] && ldnmp_update_can_skip_recreate "$service" "${prepared_ids[$service]}" "${old_ids[$service]}" "$work/switch.yml" /home/web; then
       echo "$service 镜像和配置未变，运行正常，跳过重建。"
       continue
     fi
@@ -2297,9 +2408,13 @@ LDNMP_MYSQL_CHECK
       }
     cp -p -- "$live" "$work/before-service.yml" &&
       cmp -s -- "$live" "$work/original" || return 1
-    if ! ldnmp_update_switch_service "$service" "${prepared_ids[$service]}" "$work/switch.yml" "${live%/*}"; then
+    service_ioncube="$ioncube"
+    [ "$service" != php74 ] || service_ioncube="$php74_ioncube"
+    active_service="$service" active_rollback="$rollback_image" active_ready=n
+    if ! ldnmp_update_switch_service "$service" "${prepared_ids[$service]}" "$work/switch.yml" "${live%/*}" "$work/$service.runtime.tar" "$service_ioncube"; then
       case "$service" in
         nginx|php|php74)
+          trap '' INT TERM
           if ldnmp_update_restore_service "$service" "$rollback_image" "$live" "$work" "${old_ids[$service]}"; then
             if [ "$(docker inspect --type container --format '{{.Image}}' "$service")" = "$rollback_image" ]; then
               unset 'php_snapshots[$service]'
@@ -2313,23 +2428,82 @@ LDNMP_MYSQL_CHECK
       echo '更新未完成，后续服务未切换。' >&2
       return 1
     fi
+    active_ready=y
     cmp -s -- "$live" "$work/original" || { echo "$service 已切换，但 Compose 被其他操作修改，未覆盖配置。" >&2; return 1; }
-    cp -p -- "$work/switch.yml" "$work/original" && mv -fT -- "$work/switch.yml" "$live" || return 1
+    cp -p -- "$work/switch.yml" "$work/publish.yml" && mv -fT -- "$work/publish.yml" "$live" && cp -p -- "$live" "$work/original" || return 1
+    active_service=
   done
   echo '更新完成，目标容器已通过运行检查。'
 )
 
-phpmyadmin_upgrade() {
-  local ldnmp_pods="phpmyadmin"
-  local docker_port=8877
-  local dbuse=$(grep -oP 'MYSQL_USER:\s*\K.*' /home/web/docker-compose.yml | tr -d '[:space:]')
-  local dbusepasswd=$(grep -oP 'MYSQL_PASSWORD:\s*\K.*' /home/web/docker-compose.yml | tr -d '[:space:]')
+ldnmp_phpmyadmin_http() {
+  docker exec "$1" php -d allow_url_fopen=1 -r '$c=stream_context_create(["http"=>["timeout"=>2]]); exit(@file_get_contents("http://127.0.0.1:80/",false,$c)===false ? 1 : 0);' >/dev/null 2>&1
+}
 
-  cd /home/web/
-  docker rm -f $ldnmp_pods > /dev/null 2>&1
-  docker images --filter=reference="$ldnmp_pods*" -q | xargs docker rmi > /dev/null 2>&1
-  curl -sS -O https://raw.githubusercontent.com/zaixiangjian/docker/refs/heads/main/docker-compose.phpmyadmin.yml
-  docker compose -f docker-compose.phpmyadmin.yml up -d
+phpmyadmin_upgrade() (
+  local root=/home/web live=/home/web/docker-compose.phpmyadmin.yml work config image image_id old= old_image= probe= project i
+  local ldnmp_pods=phpmyadmin
+  local docker_port=8877
+  local dbuse dbusepasswd
+
+  [ -d "$root" ] && [ ! -L "$root" ] && [ ! -L "$live" ] || return 1
+  exec 8>/run/kejilion-ldnmp-update.lock || return 1
+  flock -n 8 || { echo '已有 LDNMP 更新正在进行。'; return 1; }
+  work=$(mktemp -d "$root/.kejilion-phpmyadmin.XXXXXXXX") || return 1
+  trap '[ -z "$probe" ] || docker rm -f "$probe" >/dev/null 2>&1 || :; rm -rf -- "$work"' EXIT
+  config="$work/compose.yml"
+  docker info --format '{{.ServerVersion}}' >/dev/null || return 1
+  old=$(docker container ls -aq --no-trunc --filter 'name=^/phpmyadmin$') || return 1
+  if [ -f "$live" ]; then
+    cp -p -- "$live" "$work/original" && cp -p -- "$live" "$work/before-service.yml" && cp -p -- "$live" "$config" || return 1
+  elif [ -z "$old" ]; then
+    curl -fsSL --connect-timeout 8 --max-time 30 -o "$config" https://raw.githubusercontent.com/zaixiangjian/docker/refs/heads/main/docker-compose.phpmyadmin.yml || return 1
+  else
+    echo '未找到现有 phpMyAdmin 的 Compose；旧容器不会被删除。' >&2; return 1
+  fi
+  local -a dc=(docker compose --project-directory "$root" -f "$config")
+  "${dc[@]}" config --format json > "$work/model.json" || return 1
+  read -r project image < <(python3 - "$work/model.json" <<'LDNMP_PMA_MODEL'
+import json, sys
+m=json.load(open(sys.argv[1])); s=m['services']['phpmyadmin']
+if s.get('container_name')!='phpmyadmin' or s.get('build') or s.get('entrypoint') or s.get('command') or s.get('volumes') or s.get('network_mode'):
+    sys.exit('phpMyAdmin 使用自定义启动方式或挂载，未切换。')
+print(m['name'], s['image'])
+LDNMP_PMA_MODEL
+  ) || return 1
+  case "$image" in
+    kejilion-rollback/phpmyadmin:*)
+      echo 'phpMyAdmin 目前使用回滚镜像，请先核对并恢复原镜像标签再更新。' >&2; return 1 ;;
+  esac
+  if [ -n "$old" ]; then
+    [ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}/{{index .Config.Labels "com.docker.compose.service"}}' "$old")" = "$project/phpmyadmin" ] || return 1
+    old_image=$(docker inspect -f '{{.Image}}' "$old") || return 1
+    docker inspect -f '{{json .NetworkSettings.Networks}}' "$old" > "$work/networks.json" || return 1
+    python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); s=m["services"]["phpmyadmin"]; assert set(json.load(open(sys.argv[2])))=={m["networks"][k]["name"] for k in s.get("networks",{})}, "phpMyAdmin 网络与 Compose 不同，未切换"' "$work/model.json" "$work/networks.json" || return 1
+  fi
+  echo '先检查远程 phpMyAdmin 镜像，旧容器继续运行。'
+  "${dc[@]}" pull --policy always phpmyadmin || return 1
+  image_id=$(docker image inspect -f '{{.Id}}' "$image") || return 1
+  if [ -n "$old" ] && ldnmp_update_can_skip_recreate phpmyadmin "$image_id" "$old" "$config" "$root"; then
+    echo 'phpMyAdmin 镜像和配置未变，跳过重建。'; return 0
+  fi
+  probe=$(docker run -d --pull never --network none "$image_id") || return 1
+  for ((i=0; i<20; i++)); do
+    ldnmp_phpmyadmin_http "$probe" && break
+    sleep 1
+  done
+  [ "$i" -lt 20 ] || { echo 'phpMyAdmin HTTP 预检失败，未切换。' >&2; return 1; }
+  if [ -e "$work/original" ]; then cmp -s -- "$live" "$work/original" || return 1; else [ ! -e "$live" ] && [ ! -L "$live" ] || return 1; fi
+  [ "$(docker container ls -aq --no-trunc --filter 'name=^/phpmyadmin$')" = "$old" ] &&
+    [ "$(docker image inspect -f '{{.Id}}' "$image")" = "$image_id" ] || return 1
+  if ! ldnmp_update_switch_service phpmyadmin "$image_id" "$config" "$root"; then
+    if [ -n "$old" ]; then ldnmp_update_restore_service phpmyadmin "$old_image" "$live" "$work" "$old" || echo 'phpMyAdmin 恢复未确认，请检查容器。' >&2; fi
+    return 1
+  fi
+  if [ ! -e "$work/original" ]; then ln -T -- "$config" "$live" || return 1; fi
+  cd "$root" || return 1
+  dbuse=$(grep -oP 'MYSQL_USER:\s*\K.*' "$root/docker-compose.yml" | tr -d '[:space:]')
+  dbusepasswd=$(grep -oP 'MYSQL_PASSWORD:\s*\K.*' "$root/docker-compose.yml" | tr -d '[:space:]')
   clear
   ip_address
   has_ipv4_has_ipv6
@@ -2340,7 +2514,7 @@ phpmyadmin_upgrade() {
   echo
   send_stats "更新$ldnmp_pods"
   echo "更新${ldnmp_pods}完成"
-}
+)
 
 
 cf_purge_cache() {
@@ -2683,23 +2857,6 @@ output_status() {
 		}' /proc/net/dev)
 
 }
-
-
-ldnmp_install_status_one() {
-
-   if docker inspect "php" &>/dev/null; then
-	send_stats "无法再次安装LDNMP环境"
-	echo -e "${gl_huang}提示: ${gl_bai}完整LDNMP环境已安装。无需再次安装环境。"
-	break_end
-	linux_ldnmp
-   else
-	:
-   fi
-
-}
-
-
-
 
 
 ldnmp_install_status() {
@@ -5490,18 +5647,7 @@ linux_ldnmp() {
 	  1)
 	  send_stats "安装LDNMP环境"
 	  root_use
-	  if docker inspect --type container php >/dev/null 2>&1 || [ -s /home/web/docker-compose.yml ]; then
-	    echo '已有 LDNMP 配置或 PHP 容器；10 → 1 只用于首次安装，不覆盖现有环境。'
-	    break
-	  fi
-	  check_port
-	  install_dependency
-	  install_docker
-	  install_certbot
-
-	  ldnmp_select_versions || { echo "已取消环境版本选择。"; break; }
-	  install_ldnmp_conf socket || { echo 'LDNMP 配置准备失败。'; break; }
-	  install_ldnmp || { echo "环境配置失败，请检查上方错误。"; break; }
+	  ldnmp_install_entry socket || { echo 'LDNMP 安装未完成。'; break; }
 
 		;;
 	  2)
@@ -5512,7 +5658,7 @@ linux_ldnmp() {
 
 	  ldnmp_install_status
 	  add_yuming
-	  install_ssltls
+	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
 	  certs_status
 	  add_db
 
@@ -5546,7 +5692,7 @@ linux_ldnmp() {
 	  send_stats "安装$webname"
 	  ldnmp_install_status
 	  add_yuming
-	  install_ssltls
+	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
 	  certs_status
 	  add_db
 
@@ -5581,7 +5727,7 @@ linux_ldnmp() {
 	  send_stats "安装$webname"
 	  ldnmp_install_status
 	  add_yuming
-	  install_ssltls
+	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
 	  certs_status
 	  add_db
 
@@ -5609,20 +5755,8 @@ linux_ldnmp() {
 	  21)
 	  send_stats "安装nginx环境"
 	  root_use
-	  ldnmp_install_status_one
-	  check_port
-	  install_dependency
-	  install_docker
-	  install_certbot
-
-	  install_ldnmp_conf || { echo 'Nginx 配置准备失败。'; break; }
-	  nginx_upgrade
-
-	  clear
-	  nginx_version=$(docker exec nginx nginx -v 2>&1)
-	  nginx_version=$(echo "$nginx_version" | grep -oP "nginx/\K[0-9]+\.[0-9]+\.[0-9]+")
+	  ldnmp_install_entry nginx || { echo 'Nginx 安装未完成。'; break; }
 	  echo "nginx已安装完成"
-	  echo -e "当前版本: ${gl_huang}v$nginx_version${gl_bai}"
 	  echo ""
 		;;
 
@@ -5634,7 +5768,7 @@ linux_ldnmp() {
 	  add_yuming
 	  read -e -p "请输入跳转域名: " reverseproxy
 
-	  install_ssltls
+	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
 	  certs_status
 
 	  wget -O /home/web/conf.d/$yuming.conf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/rewrite.conf
@@ -5658,7 +5792,7 @@ linux_ldnmp() {
 	  reverseproxy=${reverseproxy:-127.0.0.1}
 	  read -e -p "请输入你的反代端口（本地端口）: " port
 
-	  install_ssltls
+	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
 	  certs_status
 
 	  wget -O /home/web/conf.d/$yuming.conf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/reverse-proxy.conf
@@ -5681,7 +5815,7 @@ linux_ldnmp() {
 	  echo -e "域名格式: ${gl_huang}google.com${gl_bai}"
 	  read -e -p "请输入你的反代域名: " fandai_yuming
 
-	  install_ssltls
+	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
 	  certs_status
 
 	  wget -O /home/web/conf.d/$yuming.conf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/reverse-proxy-domain.conf
@@ -5701,7 +5835,7 @@ linux_ldnmp() {
 	  send_stats "安装$webname"
 	  nginx_install_status
 	  add_yuming
-	  install_ssltls
+	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
 	  certs_status
 
 	  wget -O /home/web/conf.d/$yuming.conf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/html.conf
@@ -5748,7 +5882,7 @@ linux_ldnmp() {
 	  send_stats "安装$webname"
 	  ldnmp_install_status
 	  add_yuming
-	  install_ssltls
+	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
 	  certs_status
 	  add_db
 
@@ -5875,7 +6009,7 @@ linux_ldnmp() {
 	    break
 	  fi
 	  add_yuming
-	  install_ssltls
+	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
 	  certs_status
 
 	  docker run -d --name halo --restart always -p 127.0.0.1:8010:8090 -v "/home/web/html/$yuming/.halo2:/root/.halo2" halohub/halo:2 || { echo 'Halo 容器启动失败，未添加反代。'; break; }
@@ -5961,9 +6095,9 @@ linux_ldnmp() {
 		case $sub_choice in
 			1)
 				send_stats "申请域名证书"
-				read -e -p "请输入你的域名: " yuming
+				read -e -p "请输入你的域名: " yuming || break
 				install_certbot
-				install_ssltls
+				install_ssltls || { echo '证书签发或部署未完成。'; break_end; continue; }
 				certs_status
 
 				;;
@@ -6257,7 +6391,7 @@ linux_ldnmp() {
 		  echo -e "${gl_huang}正在解压 $filename ...${gl_bai}"
 		  cd /home/ && tar --exclude='web/auto_cert_renewal.sh' --exclude='web/.auto_cert_renewal.*' -xzf "$filename" || { echo "还原失败，请检查上方错误。"; break; }
 
-		  check_port
+		  check_port || break
 		  install_dependency
 		  install_docker
 		  install_certbot
@@ -6411,13 +6545,13 @@ linux_ldnmp() {
 				  ;;
 
 			  2)
-			  read -e -p "请输入mysql版本号 （如: ${ldnmp_default_mysql_version}）（回车默认${ldnmp_default_mysql_version}）: " version || { echo "已取消 MySQL 更新。"; break; }
+			  read -e -p "请输入 MySQL 版本号（回车默认 $ldnmp_default_mysql_version）: " version || { echo "已取消 MySQL 更新。"; break; }
 			  version=${version:-$ldnmp_default_mysql_version}
 			  ldnmp_update_prepared mysql "$version" || echo "更新 MySQL 失败，请检查上方错误。"
 
 				  ;;
 			  3)
-			  read -e -p "请输入php版本号 （如: 7.4 8.0 8.1 8.2 8.3 8.4 8.5）（回车默认${ldnmp_default_php_version}）: " version || { echo "已取消 PHP 更新。"; break; }
+			  read -e -p "请输入 PHP 版本号（回车默认 $ldnmp_default_php_version）: " version || { echo "已取消 PHP 更新。"; break; }
 			  version=${version:-$ldnmp_default_php_version}
 			  ldnmp_select_ioncube || break
 			  ldnmp_update_prepared php '' "$version" "$ldnmp_selected_ioncube" || echo "更新 PHP 失败，请检查上方错误。"
@@ -6435,7 +6569,8 @@ linux_ldnmp() {
 					echo "完整更新先预检，MySQL 仅允许同一版本线且不降级。"
 					local php74_services ldnmp_update_php74_version= ldnmp_update_php74_ioncube=n
 					php74_services=$(docker compose -f /home/web/docker-compose.yml config --services) || { echo '无法读取 Compose 服务，未更新。'; break; }
-					ldnmp_select_versions || { echo "已取消环境版本选择。"; break; }
+					local ldnmp_selected_mysql_version= ldnmp_selected_php_version= ldnmp_selected_ioncube=n
+					ldnmp_select_versions || { echo '已取消环境版本选择。'; break; }
 					if grep -Fxq php74 <<< "$php74_services"; then
 					  ldnmp_select_update_php74_version || { echo '已取消第二套 PHP 版本选择。'; break; }
 					  ldnmp_update_php74_ioncube=$(ldnmp_select_ioncube php74 >&2 && printf '%s' "$ldnmp_selected_ioncube") || { echo '已取消第二套 PHP 的 ionCube 选择。'; break; }
@@ -6449,7 +6584,7 @@ linux_ldnmp() {
 				  ;;
 
 			  6)
-			  phpmyadmin_upgrade
+			  phpmyadmin_upgrade || echo 'phpMyAdmin 更新未完成，请检查上方错误。'
 				  ;;
 			  7)
 			  local ldnmp_update_php74_version
