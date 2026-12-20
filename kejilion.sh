@@ -1879,15 +1879,24 @@ ldnmp_activate_php_site() {
 }
 
 ldnmp_expand_nginx_only() (
-  local existing="$1" service id identity candidate digest dir contents mounts model
+  local existing="$1" service id identity state candidate digest dir contents mounts model
   local compose=/home/web/docker-compose.yml marker=/home/web/.kejilion-install-expand
   local -a dc=(docker compose --project-directory /home/web -f "$compose")
   [ -f "$compose" ] && grep -qx nginx <<< "$existing" || return 1
   [ ! -e /home/web/.kejilion-install-nginx ] && [ ! -L /home/web/.kejilion-install-nginx ] || return 1
   ldnmp_validate_socket_compose "$compose" || return 1
-  id=$("${dc[@]}" ps -q --no-trunc nginx) && [ -n "$id" ] || return 1
+  id=$("${dc[@]}" ps -a -q --no-trunc nginx) && [ -n "$id" ] || return 1
   identity=$(docker inspect --type container --format '{{.Id}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.HostConfig.NetworkMode}}' nginx) || return 1
   [ "$identity" = "$id|/home/web|$compose|nginx|host" ] || return 1
+  state=$(docker inspect --type container --format '{{.State.Status}}' "$id") || return 1
+  case "$state" in
+    running) ;;
+    exited)
+      echo '补装未完成：Nginx处于停止状态'
+      echo '请使用 10 → 37 → 8 启动。'
+      return 2 ;;
+    *) return 1 ;;
+  esac
   # A live Nginx from an older or modified Compose may not share these volumes.
   mounts=$(docker inspect --type container --format '{{json .Mounts}}' "$id") || return 1
   model=$("${dc[@]}" config --format json) || return 1
@@ -1932,11 +1941,11 @@ for path in ("/run/php", "/run/php74"):
       return 1
     fi
   fi
-  install_ldnmp expand
+  install_ldnmp expand || return 1
 )
 
 ldnmp_install_entry() (
-  local mode="$1" existing image
+  local mode="$1" existing image result
   case "$mode" in socket|nginx) ;; *) return 1 ;; esac
   exec 8>/run/kejilion-ldnmp-update.lock || return 1
   flock -n 8 || { echo '已有 LDNMP 安装或更新正在进行。'; return 1; }
@@ -1944,8 +1953,11 @@ ldnmp_install_entry() (
   if command -v docker >/dev/null; then existing=$(docker container ls -a --format '{{.Names}}') || return 1; fi
   if [ "$mode" = socket ] && [ -f /home/web/docker-compose.yml ] && grep -qx nginx <<< "$existing"; then
     if ldnmp_install_pending expand || ! grep -Eq '^(mysql|redis|php|php74)$' <<< "$existing"; then
-      ldnmp_expand_nginx_only "$existing" || { echo '补装未完成：请检查 Nginx 是否由本机 Compose 管理且正在运行，以及组件或数据目录是否冲突。'; return 1; }
-      return 0
+      if ldnmp_expand_nginx_only "$existing"; then return 0; else result=$?; fi
+      if [ "$result" -ne 2 ]; then
+        echo '补装未完成：请检查 Nginx 是否由本机 Compose 管理且正在运行，以及组件或数据目录是否冲突。'
+      fi
+      return 1
     fi
   fi
   if ldnmp_install_pending "$mode"; then
@@ -5897,7 +5909,7 @@ linux_ldnmp() {
 	  1)
 	  send_stats "安装LDNMP环境"
 	  root_use
-	  ldnmp_install_entry socket || { echo 'LDNMP 安装未完成。'; break; }
+	  ldnmp_install_entry socket || { echo 'LDNMP 安装未完成。'; break_end; continue; }
 
 		;;
 	  2)
