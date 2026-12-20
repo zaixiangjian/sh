@@ -1,5 +1,5 @@
 #!/bin/bash
-sh_v="0.1.5"
+sh_v="0.1.6"
 
 bai='\033[0m'
 hui='\e[37m'
@@ -14659,7 +14659,4 @@ else
 			;;
 	esac
 fi
-fo
-			;;
-	esac
-fi
+
