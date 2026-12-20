@@ -1275,28 +1275,43 @@ install_ldnmp() {
 	  ldnmp_validate_socket_compose /home/web/docker-compose.yml || return 1
 	  ldnmp_prepare_php_socket_binds /home/web/docker-compose.yml /home/web php php74 || return 1
 	  ldnmp_refresh_install_pending "$pending" || return 1
-	  check_swap
-	  ldnmp_prepare_nginx_log_rotation || { echo "Nginx 日志轮转配置失败，已停止安装。"; return 1; }
+	  if [ "$pending" != expand ]; then
+	    check_swap
+	    ldnmp_prepare_nginx_log_rotation || { echo "Nginx 日志轮转配置失败，已停止安装。"; return 1; }
+	  fi
 	  ldnmp_refresh_install_pending "$pending" || return 1
 	  cd /home/web || return 1
-	  docker compose up -d php php74 redis || return 1
+	  if [ "$pending" = expand ]; then
+	    docker compose up -d --no-deps mysql || return 1
+	    ldnmp_update_readiness mysql || return 1
+	    docker compose up -d --no-deps php php74 redis || return 1
+	  else
+	    docker compose up -d php php74 redis || return 1
+	  fi
 	  for service in php php74; do
 	    ldnmp_use_official_alpine_source "$service" || { echo "$service 的 Alpine 软件源配置失败。" >&2; return 1; }
 	    ldnmp_wait_php_socket "$service" "$service" || return 1
 	  done
-	  ldnmp_convert_site_fastcgi /home/web/conf.d || return 1
-	  docker compose up -d || return 1
+	  if [ "$pending" != expand ]; then
+	    ldnmp_convert_site_fastcgi /home/web/conf.d || return 1
+	    docker compose up -d || return 1
+	  fi
 	  clear
 	  echo "正在配置LDNMP环境，请耐心稍等……"
 
 	  # 定义要执行的命令
-	  commands=(
+	  commands=()
+	  if [ "$pending" != expand ]; then
+	    commands+=(
 		  "docker exec nginx chmod -R 777 /var/www/html > /dev/null 2>&1"
 		  "docker exec nginx mkdir -p /var/cache/nginx/proxy > /dev/null 2>&1"
 		  "docker exec nginx chmod 777 /var/cache/nginx/proxy > /dev/null 2>&1"
 		  "docker exec nginx mkdir -p /var/cache/nginx/fastcgi > /dev/null 2>&1"
 		  "docker exec nginx chmod 777 /var/cache/nginx/fastcgi > /dev/null 2>&1"
 		  "docker restart nginx > /dev/null 2>&1"
+	    )
+	  fi
+	  commands+=(
 
 		  "docker exec php apk update > /dev/null 2>&1"
 		  "docker exec php74 apk update > /dev/null 2>&1"
@@ -1346,7 +1361,7 @@ install_ldnmp() {
 		  "docker exec php sh -c 'echo \"max_input_vars=3000\" > /usr/local/etc/php/conf.d/max_input_vars.ini' > /dev/null 2>&1"
 
 		  # php重启
-		  "docker exec php chmod -R 777 /var/www/html"
+		  "[ '$pending' = expand ] || docker exec php chmod -R 777 /var/www/html"
 		  "docker restart php > /dev/null 2>&1"
 
 		  # php7.4安装扩展
@@ -1370,7 +1385,7 @@ install_ldnmp() {
 		  "docker exec php74 sh -c 'echo \"max_input_vars=3000\" > /usr/local/etc/php/conf.d/max_input_vars.ini' > /dev/null 2>&1"
 
 		  # php7.4重启
-		  "docker exec php74 chmod -R 777 /var/www/html"
+		  "[ '$pending' = expand ] || docker exec php74 chmod -R 777 /var/www/html"
 		  "docker restart php74 > /dev/null 2>&1"
 
 		  # redis调优
@@ -1863,6 +1878,63 @@ ldnmp_activate_php_site() {
   fi
 }
 
+ldnmp_expand_nginx_only() (
+  local existing="$1" service id identity candidate digest dir contents mounts model
+  local compose=/home/web/docker-compose.yml marker=/home/web/.kejilion-install-expand
+  local -a dc=(docker compose --project-directory /home/web -f "$compose")
+  [ -f "$compose" ] && grep -qx nginx <<< "$existing" || return 1
+  [ ! -e /home/web/.kejilion-install-nginx ] && [ ! -L /home/web/.kejilion-install-nginx ] || return 1
+  ldnmp_validate_socket_compose "$compose" || return 1
+  id=$("${dc[@]}" ps -q --no-trunc nginx) && [ -n "$id" ] || return 1
+  identity=$(docker inspect --type container --format '{{.Id}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.HostConfig.NetworkMode}}' nginx) || return 1
+  [ "$identity" = "$id|/home/web|$compose|nginx|host" ] || return 1
+  # A live Nginx from an older or modified Compose may not share these volumes.
+  mounts=$(docker inspect --type container --format '{{json .Mounts}}' "$id") || return 1
+  model=$("${dc[@]}" config --format json) || return 1
+  python3 -c '
+import json, sys
+cfg = json.load(sys.stdin)
+live = {m["Destination"]: m["Name"] for m in json.loads(sys.argv[1]) if m["Type"] == "volume"}
+for path in ("/run/php", "/run/php74"):
+    source = next(v["source"] for v in cfg["services"]["nginx"]["volumes"] if v["target"] == path)
+    if live.get(path) != cfg["volumes"][source]["name"]:
+        sys.exit("Nginx 的 Socket 卷与当前 Compose 不一致，未继续补装。")
+' "$mounts" <<< "$model" || return 1
+  if ldnmp_install_pending expand; then
+    for service in mysql redis php php74; do
+      grep -qx "$service" <<< "$existing" || continue
+      identity=$(docker inspect --type container --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}|{{index .Config.Labels "com.docker.compose.service"}}' "$service") || return 1
+      [ "$identity" = "/home/web|$compose|$service" ] || return 1
+    done
+    echo '继续补装 LDNMP，保留现有配置和数据库凭据。'
+    ldnmp_select_ioncube || return 1
+  else
+    [ ! -e "$marker" ] && [ ! -L "$marker" ] || return 1
+    [ ! -e /home/web/.kejilion-install-socket ] && [ ! -L /home/web/.kejilion-install-socket ] || return 1
+    if grep -Eq '^(mysql|redis|php|php74)$' <<< "$existing"; then return 1; fi
+    for dir in /home/web/mysql /home/web/redis; do
+      [ ! -L "$dir" ] || return 1
+      [ -e "$dir" ] || continue
+      [ -d "$dir" ] && contents=$(find "$dir" -mindepth 1 -maxdepth 1 -print -quit) && [ -z "$contents" ] || return 1
+    done
+    echo '检测到仅安装的 Nginx，将保留 Nginx 和站点配置，补装 MySQL、Redis 和 PHP。'
+    ldnmp_select_versions || return 1
+    candidate=$(mktemp /home/web/.kejilion-expand.XXXXXX) || return 1
+    trap 'rm -f -- "$candidate"' EXIT
+    cp -- "$compose" "$candidate" &&
+      ldnmp_compose_set_image mysql "mysql:${ldnmp_selected_mysql_version}" "$candidate" &&
+      ldnmp_compose_set_image php "php:${ldnmp_selected_php_version}-fpm-alpine" "$candidate" &&
+      ldnmp_validate_socket_compose "$candidate" || return 1
+    digest=$(sha256sum "$candidate") || return 1
+    (umask 077; set -o noclobber; printf '%s\n' "${digest%% *}" > "$marker") || return 1
+    if ! mv -fT -- "$candidate" "$compose"; then
+      rm -f -- "$marker"
+      return 1
+    fi
+  fi
+  install_ldnmp expand
+)
+
 ldnmp_install_entry() (
   local mode="$1" existing image
   case "$mode" in socket|nginx) ;; *) return 1 ;; esac
@@ -1870,6 +1942,12 @@ ldnmp_install_entry() (
   flock -n 8 || { echo '已有 LDNMP 安装或更新正在进行。'; return 1; }
   [ ! -L /home/web ] && [ ! -L /home/web/docker-compose.yml ] || return 1
   if command -v docker >/dev/null; then existing=$(docker container ls -a --format '{{.Names}}') || return 1; fi
+  if [ "$mode" = socket ] && [ -f /home/web/docker-compose.yml ] && grep -qx nginx <<< "$existing"; then
+    if ldnmp_install_pending expand || ! grep -Eq '^(mysql|redis|php|php74)$' <<< "$existing"; then
+      ldnmp_expand_nginx_only "$existing" || { echo '补装未完成：请检查 Nginx 是否由本机 Compose 管理且正在运行，以及组件或数据目录是否冲突。'; return 1; }
+      return 0
+    fi
+  fi
   if ldnmp_install_pending "$mode"; then
     if [ "$mode" = nginx ] && grep -Eq '^(mysql|redis|php|php74)$' <<< "$existing"; then
       echo '检测到完整环境组件，未继续仅安装 Nginx。'; return 1
