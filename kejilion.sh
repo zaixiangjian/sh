@@ -14422,11 +14422,3 @@ else
 			;;
 	esac
 fi
- k_info ;;
-			esac
-			;;
-		*)
-			k_info
-			;;
-	esac
-fi
