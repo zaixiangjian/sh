@@ -238,7 +238,7 @@ choose_site_token() {
     printf '%s\n' "${options[n-1]}"
 }
 add_reverse_proxy() (
-    local mode=${1:-http} remark domain public host port file token_name='' rc other url existing_token names
+    local mode=${1:-http} remark domain public host port file token_name='' rc other url existing_token names backend_domain
     if [[ $mode == tls-skip-verify ]]; then
         say "$YELLOW" '此选项只用于可信内网的自签 HTTPS 后端。Caddy 不会校验后端证书，无法确认后端身份；访客访问 Caddy 的 HTTPS 和 DNS-01 不受影响。'
         confirm || { echo '已取消'; exit 0; }
@@ -257,6 +257,11 @@ add_reverse_proxy() (
     port_ok "$port" || { err '后端端口无效。'; exit 1; }; port=$((10#$port))
     file="$CADDY_DIR/sites/$domain-$public.caddy"
     [[ ! -e $file && ! -L $file ]] || { err '此域名和 HTTPS 端口组合已存在。'; exit 1; }
+    if [[ $mode == tls-verify ]]; then
+        IFS= read -r -p "后端站点域名（用于 Host 和 TLS SNI，回车默认 $domain）：" backend_domain || exit 1
+        backend_domain=${backend_domain:-$domain}; backend_domain=${backend_domain,,}
+        [[ $backend_domain =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ && ${#backend_domain} -le 253 ]] || { err '后端站点域名无效，不含协议和端口。'; exit 1; }
+    fi
     for other in "$CADDY_DIR"/sites/*.caddy; do
         [[ -f $other && ! -L $other ]] || continue
         url=$(site_address "$other") || continue
@@ -278,6 +283,8 @@ add_reverse_proxy() (
             printf '# TAG: %s\nhttps://%s:%s {\n    tls {\n        dns cloudflare {env.%s}\n    }\n' "$remark" "$domain" "$public" "$token_name"
             if [[ $mode == tls-skip-verify ]]; then
                 printf '    reverse_proxy https://%s:%s {\n        transport http {\n            tls_insecure_skip_verify\n        }\n    }\n' "$host" "$port"
+            elif [[ $mode == tls-verify ]]; then
+                printf '    reverse_proxy https://%s:%s {\n        header_up Host %s\n        transport http {\n            tls_server_name %s\n        }\n    }\n' "$host" "$port" "$backend_domain" "$backend_domain"
             else
                 printf '    reverse_proxy %s:%s\n' "$host" "$port"
             fi
@@ -723,6 +730,7 @@ show_menu() {
     fi
     echo '10. 实时日志'
     echo '11. 添加 TLS Skip Verify 反向代理'
+    echo '12. 添加 HTTPS 域名反代（验证证书）'
     if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
         printf '21. 备份%s（备份到%s目录）%s\n' "$GREEN" "$BACKUP_DIR" "$RESET"
     else
@@ -750,6 +758,7 @@ main() {
             8) action=(edit_file "$CADDY_FILE" 600);; 9) action=(refresh_cloudflare_trust);;
             10) view_live_logs || err '读取 CaddyDNS 日志失败。'; continue;;
             11) action=(add_reverse_proxy tls-skip-verify);;
+            12) action=(add_reverse_proxy tls-verify);;
             21) action=(backup_app);; 22) action=(restore_app);;
             23) action=(edit_file "$ENV_FILE" 600);; 24) action=(switch_site_token);;
             99) action=(uninstall_dns);; 00) action=(repair_dns);; 0) echo '已退出'; return 0;;
