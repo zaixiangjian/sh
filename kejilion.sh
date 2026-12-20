@@ -1614,10 +1614,9 @@ install_ssltls_text() {
 
 add_ssl() {
 
-add_yuming
+add_yuming || return 1
 install_certbot
 install_ssltls || { echo '证书签发或部署未完成。' >&2; return 1; }
-certs_status
 install_ssltls_text
 ssl_ps
 }
@@ -1658,49 +1657,20 @@ openssl rand -out "$cert_dir/ticket12.key" 48 && openssl rand -out "$cert_dir/ti
 }
 
 
-certs_status() {
-
-	sleep 1
-	file_path="/etc/letsencrypt/live/$yuming/fullchain.pem"
-	if [ -f "$file_path" ]; then
-		send_stats "域名证书申请成功"
-	else
-		send_stats "域名证书申请失败"
-		echo -e "${gl_hong}注意: ${gl_bai}检测到域名证书申请失败，请检测域名是否正确解析或更换域名重新尝试！"
-		break_end
-		linux_ldnmp
-	fi
-
-}
-
-repeat_add_yuming() {
-
-domain_regex="^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$"
-if [[ $yuming =~ $domain_regex ]]; then
-  :
-else
-  send_stats "域名格式不正确"
-  echo -e "${gl_huang}提示: ${gl_bai}域名格式不正确，请重新输入"
-  break_end
-  linux_ldnmp
-fi
-
-if [ -e /home/web/conf.d/$yuming.conf ]; then
-  send_stats "域名重复使用"
-  echo -e "${gl_huang}提示: ${gl_bai}当前 ${yuming} 域名已被使用，请前往31站点管理，删除站点，再部署 ${webname} ！"
-  break_end
-  linux_ldnmp
-fi
-
-}
-
-
 add_yuming() {
+	  local entered target
 	  ip_address
 	  echo -e "先将域名解析到本机IP: ${gl_huang}$ipv4_address  $ipv6_address${gl_bai}"
-	  read -e -p "请输入你解析的域名: " yuming
-	  repeat_add_yuming
-
+	  IFS= read -r -e -p '请输入你解析的域名: ' entered || return 1
+	  entered=${entered,,}
+	  if ! [[ "$entered" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ && ${#entered} -le 253 ]]; then
+	    echo '域名格式不正确，未继续。' >&2; return 1
+	  fi
+	  target="/home/web/conf.d/$entered.conf"
+	  if [[ -e $target || -L $target ]]; then
+	    echo "域名 $entered 已有站点配置，未覆盖。" >&2; return 1
+	  fi
+	  yuming=$entered
 }
 
 
@@ -1825,9 +1795,8 @@ ldnmp_add_https_proxy() (
   if [[ $mode == skip ]]; then
     echo '此选项只适用于可信的本机或内网自签 HTTPS 后端。不验证后端证书，访客侧 HTTPS 不受影响。'
   fi
-  add_yuming
+  add_yuming || return 1
   target="/home/web/conf.d/$yuming.conf"
-  [[ ! -e "$target" && ! -L "$target" ]] || { echo '站点配置已存在，未覆盖。'; return 1; }
   read -r -e -p 'HTTPS 后端 IPv4（回车默认 127.0.0.1）：' address || return 1
   address=${address:-127.0.0.1}
   if [[ $address == 127.0.0.1 && $state != 'true host' ]]; then
@@ -1875,16 +1844,23 @@ reverse_proxy() (
   return 1
 )
 
-restart_ldnmp() {
-	  if [ "$(docker inspect --type container --format '{{.HostConfig.NetworkMode}}' nginx)" = host ]; then
-	    ldnmp_convert_site_fastcgi /home/web/conf.d && docker exec nginx nginx -t || return 1
-	  fi
-	  docker exec nginx chmod -R 777 /var/www/html
-	  docker exec php chmod -R 777 /var/www/html
-	  docker exec php74 chmod -R 777 /var/www/html
-
-	  cd /home/web && docker compose restart
-
+ldnmp_activate_php_site() {
+  local domain="$1" config mode login site
+  [[ "$domain" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z0-9]+$ ]] || return 1
+  config="/home/web/conf.d/$domain.conf"
+  site="/home/web/html/$domain"
+  [[ -s $config && ! -L $config && -d $site && ! -L $site ]] || return 1
+  mode=$(docker inspect --type container --format '{{.HostConfig.NetworkMode}}' nginx) || return 1
+  login=$(docker exec "${2:-php}" id -u www-data) || return 1
+  [[ $login =~ ^[0-9]+$ ]] || return 1
+  if ! { chown -hR -- "$login" "$site" &&
+    { [ "$mode" != host ] || sed -Ei 's|^([[:space:]]*fastcgi_pass[[:space:]]+)(php(74)?):9000[[:space:]]*;|\1unix:/run/\2/php-fpm.sock;|' "$config"; } &&
+    docker exec nginx nginx -t && docker exec nginx nginx -s reload; }; then
+    local disabled
+    disabled=$(mktemp "${config%.conf}.disabled.XXXXXX") && mv -fT -- "$config" "$disabled" &&
+      printf '站点未上线，配置已移出加载范围：%s\n' "$disabled" >&2
+    return 1
+  fi
 }
 
 ldnmp_install_entry() (
@@ -2083,9 +2059,9 @@ ldnmp_update_readiness() {
 }
 
 ldnmp_update_check_nginx() {
-  local model="$1" work="$2" output
+  local model="$1" work="$2" output main_conf="${3:-}"
   # 只挂载候选需要的只读配置和证书；不发布端口、不运行入口脚本。
-  python3 - "$model" "$work/nginx-check.json" <<'LDNMP_NGINX_CHECK' || return 1
+  python3 - "$model" "$work/nginx-check.json" "$main_conf" <<'LDNMP_NGINX_CHECK' || return 1
 import json, sys
 with open(sys.argv[1]) as f:
     model = json.load(f)
@@ -2100,7 +2076,8 @@ for v in svc.get('volumes', []):
     if target.startswith('/etc/nginx/') or target in ('/var/www/letsencrypt', '/etc/letsencrypt'):
         if v['type'] != 'bind':
             raise SystemExit('Nginx 配置不是可只读验证的 bind mount')
-        mounts.append({'type':'bind','source':v['source'],'target':target,'read_only':True,'bind':{'create_host_path':False}})
+        source = sys.argv[3] if target == '/etc/nginx/nginx.conf' and sys.argv[3] else v['source']
+        mounts.append({'type':'bind','source':source,'target':target,'read_only':True,'bind':{'create_host_path':False}})
     elif mode == 'host' and target in ('/run/php','/run/php74'):
         if v['type'] != 'volume':
             raise SystemExit('Nginx 的 PHP Socket 不是命名卷')
@@ -2125,6 +2102,202 @@ LDNMP_NGINX_CHECK
   fi
   echo 'Nginx 配置预检通过。'
 }
+
+ldnmp_tune() (
+  local mode="$1" root=/home/web work service file name image nginx_connections redis_mb old_mem old_policy mysql_file pool ids
+  case "$mode" in
+    standard) nginx_connections=1024; redis_mb=512; mysql_file=custom_mysql_config-1.cnf; pool=www-1.conf ;;
+    high) nginx_connections=10240; redis_mb=1024; mysql_file=custom_mysql_config.cnf; pool=www.conf ;;
+    *) return 1 ;;
+  esac
+  exec 8>/run/kejilion-ldnmp-update.lock && flock -n 8 || return 1
+  [[ -f $root/nginx.conf && ! -L $root/nginx.conf && -f $root/docker-compose.yml && ! -L $root/docker-compose.yml ]] || return 1
+  ldnmp_install_status || return 1
+  work=$(mktemp -d /home/.kejilion-tune.XXXXXX) || return 1
+  local -a php_services=(php) active=()
+  local -A old_id=() changed=()
+  local keep_work=n
+  trap '[ "$keep_work" = y ] || rm -rf -- "$work"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  ids=$(docker container ls -a --format '{{.Names}}') || return 1
+  if grep -Fxq php74 <<< "$ids"; then php_services+=(php74); fi
+  for service in nginx mysql redis "${php_services[@]}"; do
+    old_id[$service]=$(docker inspect --type container -f '{{if .State.Running}}{{.Id}}{{end}}' "$service") || return 1
+    [ -n "${old_id[$service]}" ] || { echo "$service 未运行，未应用调优。" >&2; return 1; }
+  done
+  for file in optimized_php.ini "$pool" "$mysql_file"; do
+    curl -fsSL --connect-timeout 8 --max-time 30 -o "$work/$file" "${gh_proxy:-}https://raw.githubusercontent.com/zaixiangjian/sh/main/$file" || return 1
+  done
+  [ -s "$work/optimized_php.ini" ] && [ -s "$work/$pool" ] || return 1
+  # The standard MySQL preset is intentionally empty (stock settings).
+  if [ "$mode" = high ]; then [ -s "$work/$mysql_file" ] || return 1; fi
+  if grep -Eq '^[[:space:]]*listen[[:space:]]*=' "$work/$pool"; then echo 'PHP 调优模板不能覆盖现有监听地址。' >&2; return 1; fi
+  cp -p -- "$root/nginx.conf" "$work/nginx.old" || return 1
+  python3 - "$work/nginx.old" "$work/nginx.new" "$nginx_connections" <<'LDNMP_TUNE_NGINX' || return 1
+import pathlib, re, sys
+a,b,n = sys.argv[1:]
+data,count = re.subn(rb'(?m)^([ \t]*worker_connections[ \t]+)[0-9]+([ \t]*;)',lambda m:m[1]+n.encode()+m[2],pathlib.Path(a).read_bytes())
+if count != 1: sys.exit('无法唯一定位有效的 worker_connections，未调优。')
+pathlib.Path(b).write_bytes(data)
+LDNMP_TUNE_NGINX
+  if ! cmp -s -- "$work/nginx.old" "$work/nginx.new"; then
+    changed[nginx]=y
+    docker compose --project-directory "$root" -f "$root/docker-compose.yml" config --format json > "$work/model.json" || return 1
+    image=$(docker inspect -f '{{.Image}}' nginx) || return 1
+    python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["services"]["nginx"]["image"]=sys.argv[2]; json.dump(d,open(p,"w"))' "$work/model.json" "$image" || return 1
+    ldnmp_update_check_nginx "$work/model.json" "$work" "$work/nginx.new" || return 1
+  fi
+  local php_ini=/usr/local/etc/php/conf.d/optimized_php.ini php_pool=/usr/local/etc/php-fpm.d/www.conf mysql_dir=/etc/mysql/conf.d
+  ldnmp_tune_check_container_paths() {
+    local c="$1" mounts
+    shift
+    mounts=$(docker inspect -f '{{json .Mounts}}' "$c") || return 1
+    python3 -c 'import json,posixpath,sys
+for m in json.load(sys.stdin):
+    target=m["Destination"]
+    if any(posixpath.commonpath((target,p)) in (target,p) for p in sys.argv[1:]):
+        sys.exit("调优目标由容器挂载管理，未覆盖："+target)' "$@" <<< "$mounts"
+  }
+  ldnmp_tune_snapshot() {
+    local c="$1" src="$2" out="$3"
+    if docker exec "$c" test -e "$src"; then
+      docker exec "$c" sh -ec 'test -f "$1" && test ! -L "$1"' sh "$src" && docker cp "$c:$src" "$out"
+    else
+      docker exec "$c" test ! -L "$src"
+    fi
+  }
+  ldnmp_tune_restore_file() {
+    local c="$1" src="$2" dest="$3"
+    if [ -f "$src" ]; then
+      docker cp -a "$src" "$c:$dest"
+    elif [ "$(docker inspect -f '{{.State.Running}}' "$c")" = true ]; then
+      docker exec "$c" rm -f -- "$dest"
+    else
+      # A failed restart may leave the container stopped; neutralize the added override offline.
+      : > "$work/empty" && docker cp "$work/empty" "$c:$dest"
+    fi
+  }
+  for service in "${php_services[@]}"; do
+    mkdir "$work/$service" || return 1
+    ldnmp_tune_check_container_paths "$service" "$php_ini" "$php_pool" || return 1
+    ldnmp_tune_snapshot "$service" "$php_ini" "$work/$service/ini" &&
+      ldnmp_tune_snapshot "$service" "$php_pool" "$work/$service/pool" || return 1
+    if cmp -s "$work/$service/ini" "$work/optimized_php.ini" && cmp -s "$work/$service/pool" "$work/$pool"; then continue; fi
+    changed[$service]=y
+    docker cp "$service:/usr/local/etc/php-fpm.d/." "$work/$service/fpm" || return 1
+    cp -- "$work/$pool" "$work/$service/fpm/www.conf" || return 1
+    image=$(docker inspect -f '{{.Image}}' "$service") || return 1
+    docker run --rm --pull never --network none -e PHP_INI_SCAN_DIR= \
+      --mount "type=bind,src=$work/$service/fpm,dst=/usr/local/etc/php-fpm.d,readonly" \
+      --entrypoint php-fpm "$image" -n -t || return 1
+    # Verify the downloaded PHP INI with the actual installed extension set without changing files.
+    docker exec "$service" php -r 'exit(extension_loaded("Zend OPcache") ? 0 : 1);' || return 1
+    docker run --rm -i --pull never --network none --entrypoint php "$image" -n -r \
+      'exit(parse_ini_string(stream_get_contents(STDIN),false,INI_SCANNER_RAW)===false ? 1 : 0);' < "$work/optimized_php.ini" || return 1
+  done
+  mkdir "$work/mysql" || return 1
+  ldnmp_tune_check_container_paths mysql "$mysql_dir/custom_mysql_config.cnf" "$mysql_dir/custom_mysql_config-1.cnf" || return 1
+  for file in custom_mysql_config.cnf custom_mysql_config-1.cnf; do
+    ldnmp_tune_snapshot mysql "$mysql_dir/$file" "$work/mysql/$file" || return 1
+  done
+  if { [ -s "$work/$mysql_file" ] || [ -e "$work/mysql/$mysql_file" ]; } && ! cmp -s "$work/mysql/$mysql_file" "$work/$mysql_file" ||
+     { [ "$mode" = standard ] && [ -e "$work/mysql/custom_mysql_config.cnf" ]; } ||
+     { [ "$mode" = high ] && [ -e "$work/mysql/custom_mysql_config-1.cnf" ]; }; then
+    changed[mysql]=y
+    docker cp "mysql:$mysql_dir/." "$work/mysql-probe" || return 1
+    rm -f -- "$work/mysql-probe/custom_mysql_config.cnf" "$work/mysql-probe/custom_mysql_config-1.cnf" || return 1
+    cp -- "$work/$mysql_file" "$work/mysql-probe/$mysql_file" || return 1
+    image=$(docker inspect -f '{{.Image}}' mysql) || return 1
+    docker run --rm --pull never --network none --mount "type=bind,src=$work/mysql-probe,dst=$mysql_dir,readonly" \
+      --entrypoint mysqld "$image" --validate-config || return 1
+  fi
+  ldnmp_tune_redis_get() {
+    local result
+    result=$(docker exec redis redis-cli --raw CONFIG GET "$1") || return 1
+    [[ "$result" = "$1"$'\n'* ]] || return 1
+    printf '%s\n' "${result#*$'\n'}"
+  }
+  old_mem=$(ldnmp_tune_redis_get maxmemory) && old_policy=$(ldnmp_tune_redis_get maxmemory-policy) || return 1
+  [[ "$old_mem" =~ ^[0-9]+$ && "$old_policy" =~ ^[a-z-]+$ ]] || return 1
+  [ "$old_mem" = "$((redis_mb * 1024 * 1024))" ] && [ "$old_policy" = allkeys-lru ] || changed[redis]=y
+  for service in nginx mysql redis "${php_services[@]}"; do
+    [ "$(docker inspect -f '{{if .State.Running}}{{.Id}}{{end}}' "$service")" = "${old_id[$service]}" ] || return 1
+  done
+  cmp -s -- "$root/nginx.conf" "$work/nginx.old" || return 1
+  ldnmp_tune_rollback() {
+    local rc=$? ok=y c
+    if [ "$rc" != 0 ]; then
+      trap '' INT TERM
+      for c in "${active[@]}"; do
+        if [ "$(docker inspect -f '{{.Id}}' "$c")" != "${old_id[$c]}" ]; then ok=n; continue; fi
+        case "$c" in
+          nginx) cat "$work/nginx.old" > "$root/nginx.conf" && docker exec nginx nginx -t && docker exec nginx nginx -s reload || ok=n ;;
+          php|php74) ldnmp_tune_restore_file "$c" "$work/$c/ini" "$php_ini" && ldnmp_tune_restore_file "$c" "$work/$c/pool" "$php_pool" && docker restart "$c" && ldnmp_update_readiness "$c" || ok=n ;;
+          mysql)
+            for name in custom_mysql_config.cnf custom_mysql_config-1.cnf; do ldnmp_tune_restore_file mysql "$work/mysql/$name" "$mysql_dir/$name" || ok=n; done
+            docker restart mysql && ldnmp_update_readiness mysql || ok=n ;;
+          redis) [ "$(docker exec redis redis-cli CONFIG SET maxmemory "$old_mem")" = OK ] && [ "$(docker exec redis redis-cli CONFIG SET maxmemory-policy "$old_policy")" = OK ] || ok=n ;;
+        esac
+      done
+      if [ "$ok" = n ]; then keep_work=y; echo "调优恢复未确认，原配置保留在 $work" >&2; fi
+    fi
+    [ "$keep_work" = y ] || rm -rf -- "$work"
+    return "$rc"
+  }
+  trap ldnmp_tune_rollback EXIT
+  for service in nginx "${php_services[@]}" mysql redis; do
+    [ "${changed[$service]:-}" = y ] || continue
+    active=("$service" "${active[@]}")
+    case "$service" in
+      nginx) cat "$work/nginx.new" > "$root/nginx.conf" && docker exec nginx nginx -t && docker exec nginx nginx -s reload || return 1 ;;
+      php|php74) docker cp "$work/optimized_php.ini" "$service:$php_ini" && docker cp "$work/$pool" "$service:$php_pool" && docker exec "$service" php-fpm -t && docker restart "$service" && ldnmp_update_readiness "$service" || return 1 ;;
+      mysql)
+        docker exec mysql rm -f -- "$mysql_dir/custom_mysql_config.cnf" "$mysql_dir/custom_mysql_config-1.cnf" || return 1
+        if [ -s "$work/$mysql_file" ]; then docker cp "$work/$mysql_file" "mysql:$mysql_dir/$mysql_file" || return 1; fi
+        docker restart mysql && ldnmp_update_readiness mysql || return 1 ;;
+      redis) [ "$(docker exec redis redis-cli CONFIG SET maxmemory "${redis_mb}mb")" = OK ] && [ "$(docker exec redis redis-cli CONFIG SET maxmemory-policy allkeys-lru)" = OK ] && [ "$(ldnmp_tune_redis_get maxmemory)" = "$((redis_mb * 1024 * 1024))" ] && [ "$(ldnmp_tune_redis_get maxmemory-policy)" = allkeys-lru ] || return 1 ;;
+    esac
+  done
+  echo 'LDNMP 调优完成；未变化的服务未重启。'
+)
+
+ldnmp_uninstall() (
+  local root=/home/web reply file project ids remaining id mounts
+  local -a manifests=()
+  printf '将卸载 LDNMP 并删除 %s 及其中的网站、数据库和配置。/home 下的独立备份和共享镜像保留。\n' "$root"
+  IFS= read -r -p '输入 yes 确认：' reply && [ "$reply" = yes ] || { echo '已取消。'; return 0; }
+  exec 8>/run/kejilion-ldnmp-update.lock && flock -n 8 || return 1
+  [[ -d $root && ! -L $root && -f $root/docker-compose.yml && ! -L $root/docker-compose.yml ]] || return 1
+  cd /home || return 1
+  for file in "$root/docker-compose.phpmyadmin.yml" "$root/docker-compose.yml"; do
+    [[ ! -L $file ]] || return 1
+    [ -e "$file" ] || continue
+    [ -f "$file" ] || return 1
+    project=$(set -o pipefail; docker compose --project-directory "$root" -f "$file" config --format json |
+      python3 -c 'import json,sys; m=json.load(sys.stdin); s=m["services"]; assert m["name"] and set(s).issubset(sys.argv[1:]); assert all(v.get("container_name")==k for k,v in s.items()); print(m["name"])' nginx php php74 mysql redis phpmyadmin) || return 1
+    ids=$(docker compose --project-directory "$root" -f "$file" ps -aq) || return 1
+    for id in $ids; do
+      [ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$id")" = "$project $root" ] || return 1
+    done
+    manifests+=("$file")
+  done
+  for file in "${manifests[@]}"; do
+    docker compose --project-directory "$root" -f "$file" down || return 1
+    remaining=$(docker compose --project-directory "$root" -f "$file" ps -aq) && [ -z "$remaining" ] || return 1
+  done
+  remaining=$(docker ps -a --format '{{.Names}}') || return 1
+  if grep -Eq '^(nginx|php|php74|mysql|redis|phpmyadmin)$' <<< "$remaining"; then
+    echo '仍有目标同名容器，保留网站目录。' >&2; return 1
+  fi
+  # Refuse deletion while any running container still has a bind into this tree.
+  ids=$(docker ps -q) || return 1
+  for id in $ids; do
+    mounts=$(docker inspect -f '{{json .Mounts}}' "$id") || return 1
+    python3 -c 'import json,sys,os; r=sys.argv[1]; assert not any(os.path.commonpath((r,p))==p or os.path.commonpath((r,p))==r for m in json.load(sys.stdin) if m.get("Type")=="bind" for p in [os.path.realpath(m["Source"])])' "$root" <<< "$mounts" || return 1
+  done
+  rm -rf --one-file-system -- "$root" && [ ! -e "$root" ] && echo 'LDNMP 已卸载。'
+)
 
 ldnmp_update_restore_service() {
   local service="$1" previous_image="$2" live="$3" work="$4" previous_container="$5" current previous_ref rollback_ref suffix
@@ -2860,32 +3033,19 @@ output_status() {
 
 
 ldnmp_install_status() {
-
-   if docker inspect "php" &>/dev/null; then
-	echo "LDNMP环境已安装，开始部署 $webname"
-   else
-	send_stats "请先安装LDNMP环境"
-	echo -e "${gl_huang}提示: ${gl_bai}LDNMP环境未安装，请先安装LDNMP环境，再部署网站"
-	break_end
-	linux_ldnmp
-
-   fi
-
+  local service
+  for service in nginx php mysql redis; do
+    [ "$(docker inspect --type container -f '{{.State.Running}}' "$service")" = true ] || {
+      echo "$service 未运行或无法检查，未开始部署。" >&2; return 1;
+    }
+  done
 }
 
 
 nginx_install_status() {
-
-   if docker inspect "nginx" &>/dev/null; then
-	echo "nginx环境已安装，开始部署 $webname"
-   else
-	send_stats "请先安装nginx环境"
-	echo -e "${gl_huang}提示: ${gl_bai}nginx未安装，请先安装nginx环境，再部署网站"
-	break_end
-	linux_ldnmp
-
-   fi
-
+  [ "$(docker inspect --type container -f '{{.State.Running}}' nginx)" = true ] || {
+    echo 'Nginx 未运行或无法检查，未开始部署。' >&2; return 1;
+  }
 }
 
 
@@ -5578,7 +5738,7 @@ CF_SHIELD_RUNNER
 )
 
 linux_ldnmp() {
-  local renewal_notice=
+  local renewal_notice= PHP_Version
   if [ "${1:-}" = check-renewal ]; then
     renewal_notice=$(ldnmp_cert_renewal_on_entry 2>&1) || :
     local log_rotation_notice
@@ -5588,7 +5748,6 @@ linux_ldnmp() {
   fi
   while true; do
 	clear
-	# send_stats "LDNMP建站"
 	echo -e "${gl_huang}▶ LDNMP建站"
 	if [ -n "$renewal_notice" ]; then
 		printf '%s\n' "$renewal_notice"
@@ -5640,7 +5799,7 @@ linux_ldnmp() {
 	echo -e "${gl_huang}------------------------"
 	echo -e "${gl_huang}0.   ${gl_bai}返回主菜单"
 	echo -e "${gl_huang}------------------------${gl_bai}"
-	read -e -p "请输入你的选择: " sub_choice
+	read -e -p "请输入你的选择: " sub_choice || break
 
 
 	case $sub_choice in
@@ -5656,11 +5815,10 @@ linux_ldnmp() {
 	  webname="WordPress"
 	  send_stats "安装$webname"
 
-	  ldnmp_install_status
-	  add_yuming
+	  ldnmp_install_status || { break_end; continue; }
+	  add_yuming || { break_end; continue; }
 	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
-	  certs_status
-	  add_db
+	  add_db || { echo '创建或授权站点数据库失败，未继续建站。' >&2; break_end; continue; }
 
 	  wget -O /home/web/conf.d/$yuming.conf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/wordpress.com.conf
 	  sed -i "s/yuming.com/$yuming/g" /home/web/conf.d/$yuming.conf
@@ -5674,7 +5832,7 @@ linux_ldnmp() {
 
 	  echo "define('FS_METHOD', 'direct'); define('WP_REDIS_HOST', 'redis'); define('WP_REDIS_PORT', '6379');" >> /home/web/html/$yuming/wordpress/wp-config-sample.php
 
-	  restart_ldnmp
+	  ldnmp_activate_php_site "$yuming" || { echo '新站点未上线。' >&2; break_end; continue; }
 
 	  ldnmp_web_on
 	  echo "数据库名: $dbname"
@@ -5690,11 +5848,10 @@ linux_ldnmp() {
 	  # Discuz论坛
 	  webname="Discuz论坛"
 	  send_stats "安装$webname"
-	  ldnmp_install_status
-	  add_yuming
+	  ldnmp_install_status || { break_end; continue; }
+	  add_yuming || { break_end; continue; }
 	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
-	  certs_status
-	  add_db
+	  add_db || { echo '创建或授权站点数据库失败，未继续建站。' >&2; break_end; continue; }
 
 	  wget -O /home/web/conf.d/$yuming.conf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/discuz.com.conf
 
@@ -5707,7 +5864,7 @@ linux_ldnmp() {
 	  unzip latest.zip
 	  rm latest.zip
 
-	  restart_ldnmp
+	  ldnmp_activate_php_site "$yuming" || { echo '新站点未上线。' >&2; break_end; continue; }
 
 
 	  ldnmp_web_on
@@ -5725,11 +5882,10 @@ linux_ldnmp() {
 	  # 可道云桌面
 	  webname="可道云桌面"
 	  send_stats "安装$webname"
-	  ldnmp_install_status
-	  add_yuming
+	  ldnmp_install_status || { break_end; continue; }
+	  add_yuming || { break_end; continue; }
 	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
-	  certs_status
-	  add_db
+	  add_db || { echo '创建或授权站点数据库失败，未继续建站。' >&2; break_end; continue; }
 
 	  wget -O /home/web/conf.d/$yuming.conf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/kdy.com.conf
 	  sed -i "s/yuming.com/$yuming/g" /home/web/conf.d/$yuming.conf
@@ -5741,7 +5897,7 @@ linux_ldnmp() {
 	  unzip -o latest.zip
 	  rm latest.zip
 	  mv /home/web/html/$yuming/kodbox* /home/web/html/$yuming/kodbox
-	  restart_ldnmp
+	  ldnmp_activate_php_site "$yuming" || { echo '新站点未上线。' >&2; break_end; continue; }
 
 	  ldnmp_web_on
 	  echo "数据库地址: mysql"
@@ -5764,12 +5920,11 @@ linux_ldnmp() {
 	  clear
 	  webname="站点重定向"
 	  send_stats "安装$webname"
-	  nginx_install_status
-	  add_yuming
+	  nginx_install_status || { break_end; continue; }
+	  add_yuming || { break_end; continue; }
 	  read -e -p "请输入跳转域名: " reverseproxy
 
 	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
-	  certs_status
 
 	  wget -O /home/web/conf.d/$yuming.conf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/rewrite.conf
 	  sed -i "s/yuming.com/$yuming/g" /home/web/conf.d/$yuming.conf
@@ -5786,14 +5941,13 @@ linux_ldnmp() {
 	  clear
 	  webname="反向代理-IP+端口"
 	  send_stats "安装$webname"
-	  nginx_install_status
-	  add_yuming
+	  nginx_install_status || { break_end; continue; }
+	  add_yuming || { break_end; continue; }
 	  read -e -p "请输入你的反代IP（回车默认127.0.0.1）: " reverseproxy
 	  reverseproxy=${reverseproxy:-127.0.0.1}
 	  read -e -p "请输入你的反代端口（本地端口）: " port
 
 	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
-	  certs_status
 
 	  wget -O /home/web/conf.d/$yuming.conf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/reverse-proxy.conf
 	  sed -i "s/yuming.com/$yuming/g" /home/web/conf.d/$yuming.conf
@@ -5810,13 +5964,12 @@ linux_ldnmp() {
 	  clear
 	  webname="反向代理-域名"
 	  send_stats "安装$webname"
-	  nginx_install_status
-	  add_yuming
+	  nginx_install_status || { break_end; continue; }
+	  add_yuming || { break_end; continue; }
 	  echo -e "域名格式: ${gl_huang}google.com${gl_bai}"
 	  read -e -p "请输入你的反代域名: " fandai_yuming
 
 	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
-	  certs_status
 
 	  wget -O /home/web/conf.d/$yuming.conf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/reverse-proxy-domain.conf
 	  sed -i "s/yuming.com/$yuming/g" /home/web/conf.d/$yuming.conf
@@ -5833,10 +5986,9 @@ linux_ldnmp() {
 	  clear
 	  webname="静态站点"
 	  send_stats "安装$webname"
-	  nginx_install_status
-	  add_yuming
+	  nginx_install_status || { break_end; continue; }
+	  add_yuming || { break_end; continue; }
 	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
-	  certs_status
 
 	  wget -O /home/web/conf.d/$yuming.conf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/html.conf
 	  sed -i "s/yuming.com/$yuming/g" /home/web/conf.d/$yuming.conf
@@ -5880,11 +6032,10 @@ linux_ldnmp() {
 	  clear
 	  webname="自定义 PHP 站点"
 	  send_stats "安装$webname"
-	  ldnmp_install_status
-	  add_yuming
+	  ldnmp_install_status || { break_end; continue; }
+	  add_yuming || { break_end; continue; }
 	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
-	  certs_status
-	  add_db
+	  add_db || { echo '创建或授权站点数据库失败，未继续建站。' >&2; break_end; continue; }
 
 	  wget -O /home/web/conf.d/$yuming.conf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/index_php.conf
 	  sed -i "s/yuming.com/$yuming/g" /home/web/conf.d/$yuming.conf
@@ -5919,7 +6070,7 @@ linux_ldnmp() {
 	  clear
 	  echo -e "[${gl_huang}3/6${gl_bai}] 请选择PHP版本"
 	  echo "-------------"
-	  read -e -p "1. php最新版 | 2. php7.4 : " pho_v
+	  read -e -p "1. 主 PHP | 2. 第二套 PHP : " pho_v || break
 	  case "$pho_v" in
 		1)
 		  PHP_Version="php"
@@ -5930,6 +6081,7 @@ linux_ldnmp() {
 		  ;;
 		*)
 		  echo "无效的选择，请重新输入。"
+		  break_end; continue
 		  ;;
 	  esac
 
@@ -5938,11 +6090,15 @@ linux_ldnmp() {
 	  echo -e "[${gl_huang}4/6${gl_bai}] 安装指定扩展"
 	  echo "-------------"
 	  echo "已经安装的扩展"
-	  docker exec php php -m
+	  docker exec "$PHP_Version" php -m || { echo '无法读取所选 PHP 服务，未继续。' >&2; break_end; continue; }
 
-	  read -e -p "$(echo -e "输入需要安装的扩展名称，如 ${gl_huang}SourceGuardian imap ftp${gl_bai} 等等。直接回车将跳过安装 ： ")" php_extensions
+	  read -e -p "$(echo -e "输入需要安装的扩展名称，如 ${gl_huang}SourceGuardian imap ftp${gl_bai} 等等。直接回车将跳过安装 ： ")" php_extensions || break
 	  if [ -n "$php_extensions" ]; then
-		  docker exec $PHP_Version install-php-extensions $php_extensions
+		  local -a extensions=()
+		  read -r -a extensions <<< "$php_extensions"
+		  if ((${#extensions[@]})); then
+		    docker exec "$PHP_Version" install-php-extensions "${extensions[@]}" || { echo 'PHP 扩展安装失败，未上线。' >&2; break_end; continue; }
+		  fi
 	  fi
 
 
@@ -5985,15 +6141,13 @@ linux_ldnmp() {
 			  ;;
 	  esac
 
-	  restart_ldnmp
+	  ldnmp_activate_php_site "$yuming" "$PHP_Version" || { echo '新站点未上线。' >&2; break_end; continue; }
 
 	  ldnmp_web_on
-	  prefix="web$(shuf -i 10-99 -n 1)_"
 	  echo "数据库地址: mysql"
 	  echo "数据库名: $dbname"
 	  echo "用户名: $dbuse"
 	  echo "密码: $dbusepasswd"
-	  echo "表前缀: $prefix"
 	  echo "管理员登录信息自行设置"
 
 		;;
@@ -6008,9 +6162,8 @@ linux_ldnmp() {
 	    echo 'Halo 需要已运行的 Host 模式 Nginx 才能通过 127.0.0.1 反代。'
 	    break
 	  fi
-	  add_yuming
+	  add_yuming || { break_end; continue; }
 	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
-	  certs_status
 
 	  docker run -d --name halo --restart always -p 127.0.0.1:8010:8090 -v "/home/web/html/$yuming/.halo2:/root/.halo2" halohub/halo:2 || { echo 'Halo 容器启动失败，未添加反代。'; break; }
 	  reverse_proxy 8010 || { echo 'Halo 容器已启动，但反代配置失败，请检查上方错误。'; break; }
@@ -6098,7 +6251,7 @@ linux_ldnmp() {
 				read -e -p "请输入你的域名: " yuming || break
 				install_certbot
 				install_ssltls || { echo '证书签发或部署未完成。'; break_end; continue; }
-				certs_status
+				echo '证书已签发并部署。'
 
 				;;
 
@@ -6447,62 +6600,12 @@ linux_ldnmp() {
 			  case $sub_choice in
 				  1)
 				  send_stats "站点标准模式"
-				  # nginx调优
-				  sed -i 's/worker_connections.*/worker_connections 1024;/' /home/web/nginx.conf
-
-				  # php调优
-				  wget -O /home/optimized_php.ini ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/sh/main/optimized_php.ini
-				  docker cp /home/optimized_php.ini php:/usr/local/etc/php/conf.d/optimized_php.ini
-				  docker cp /home/optimized_php.ini php74:/usr/local/etc/php/conf.d/optimized_php.ini
-				  rm -rf /home/optimized_php.ini
-
-				  # php调优
-				  wget -O /home/www.conf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/sh/main/www-1.conf
-				  docker cp /home/www.conf php:/usr/local/etc/php-fpm.d/www.conf
-				  docker cp /home/www.conf php74:/usr/local/etc/php-fpm.d/www.conf
-				  rm -rf /home/www.conf
-
-				  # mysql调优
-				  wget -O /home/custom_mysql_config.cnf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/sh/main/custom_mysql_config-1.cnf
-				  docker cp /home/custom_mysql_config.cnf mysql:/etc/mysql/conf.d/
-				  rm -rf /home/custom_mysql_config.cnf
-
-
-				  cd /home/web && docker compose restart
-				  docker exec redis redis-cli CONFIG SET maxmemory 512mb
-				  docker exec redis redis-cli CONFIG SET maxmemory-policy allkeys-lru
-
-				  echo "LDNMP环境已设置成 标准模式"
+				  ldnmp_tune standard || echo '标准模式未应用完成，请检查上方错误。' >&2
 
 					  ;;
 				  2)
 				  send_stats "站点高性能模式"
-				  # nginx调优
-				  sed -i 's/worker_connections.*/worker_connections 10240;/' /home/web/nginx.conf
-
-				  # php调优
-				  wget -O /home/optimized_php.ini ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/sh/main/optimized_php.ini
-				  docker cp /home/optimized_php.ini php:/usr/local/etc/php/conf.d/optimized_php.ini
-				  docker cp /home/optimized_php.ini php74:/usr/local/etc/php/conf.d/optimized_php.ini
-				  rm -rf /home/optimized_php.ini
-
-				  # php调优
-				  wget -O /home/www.conf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/sh/main/www.conf
-				  docker cp /home/www.conf php:/usr/local/etc/php-fpm.d/www.conf
-				  docker cp /home/www.conf php74:/usr/local/etc/php-fpm.d/www.conf
-				  rm -rf /home/www.conf
-
-				  # mysql调优
-				  wget -O /home/custom_mysql_config.cnf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/sh/main/custom_mysql_config.cnf
-				  docker cp /home/custom_mysql_config.cnf mysql:/etc/mysql/conf.d/
-				  rm -rf /home/custom_mysql_config.cnf
-
-				  cd /home/web && docker compose restart
-
-				  docker exec redis redis-cli CONFIG SET maxmemory 1024mb
-				  docker exec redis redis-cli CONFIG SET maxmemory-policy allkeys-lru
-
-				  echo "LDNMP环境已设置成 高性能模式"
+				  ldnmp_tune high || echo '高性能模式未应用完成，请检查上方错误。' >&2
 
 					  ;;
 				  0)
@@ -6631,24 +6734,7 @@ linux_ldnmp() {
 	38)
 		root_use
 		send_stats "卸载LDNMP环境"
-		read -e -p "$(echo -e "${gl_hong}强烈建议：${gl_bai}先备份全部网站数据，再卸载LDNMP环境。确定删除所有网站数据吗？(Y/N): ")" choice
-		case "$choice" in
-		  [Yy])
-			cd /home/web/ || { echo '无法进入 /home/web，未执行卸载。'; break; }
-			docker compose down
-			docker compose down --rmi all
-			docker compose -f docker-compose.phpmyadmin.yml down > /dev/null 2>&1
-			docker compose -f docker-compose.phpmyadmin.yml down --rmi all > /dev/null 2>&1
-			cd /home/ || { echo '无法切回 /home，未删除网站目录。'; break; }
-			rm -rf /home/web
-			;;
-		  [Nn])
-
-			;;
-		  *)
-			echo "无效的选择，请输入 Y 或 N。"
-			;;
-		esac
+		ldnmp_uninstall || echo '卸载未完成，未继续删除网站目录。' >&2
 		;;
 
 	0)
