@@ -1136,6 +1136,7 @@ def path(name):
 
 with tarfile.open(sys.argv[1], 'r:gz') as archive:
     entries = {}
+    runtime_socket = 'web/mysql/mysql.sock'
     for item in archive:
         name = path(item.name)
         relative = name.removeprefix('web/').split('/')[0]
@@ -1143,6 +1144,8 @@ with tarfile.open(sys.argv[1], 'r:gz') as archive:
             continue
         if name in entries or not (item.isdir() or item.isfile() or item.issym() or item.islnk()):
             raise ValueError(f'重复或不支持的成员：{name}')
+        if name == runtime_socket and not (item.issym() and item.linkname == '/var/run/mysqld/mysqld.sock'):
+            raise ValueError(f'MySQL 运行时 Socket 链接与预期不符：{name}')
         entries[name] = item
     if 'web' not in entries or not entries['web'].isdir() or 'web/docker-compose.yml' not in entries or not entries['web/docker-compose.yml'].isfile():
         raise ValueError('备份缺少 web 目录或 Compose 文件')
@@ -1152,7 +1155,7 @@ with tarfile.open(sys.argv[1], 'r:gz') as archive:
             if parent in entries and not entries[parent].isdir():
                 raise ValueError(f'成员经过非目录父路径：{name}')
             parent = posixpath.dirname(parent)
-        if item.issym() and not posixpath.normpath(posixpath.join(posixpath.dirname(name), item.linkname)).startswith('web/'):
+        if item.issym() and name != runtime_socket and not posixpath.normpath(posixpath.join(posixpath.dirname(name), item.linkname)).startswith('web/'):
             raise ValueError(f'符号链接指向网站目录外：{name}')
         if item.islnk() and (path(item.linkname) not in entries or not entries[path(item.linkname)].isfile()):
             raise ValueError(f'硬链接缺少普通文件目标：{name}')
@@ -1161,7 +1164,8 @@ with tarfile.open(sys.argv[1], 'r:gz') as archive:
         if item.islnk():
             return item.replace(mode=entries[path(item.linkname)].mode & 0o777)
         return item.replace(mode=item.mode & 0o777)
-    ordinary = [item for item in entries.values() if not item.islnk()]
+    # MySQL recreates this container-local runtime link on startup; never extract it.
+    ordinary = [item for name, item in entries.items() if name != runtime_socket and not item.islnk()]
     hardlinks = [item for item in entries.values() if item.islnk()]
     archive.extractall(sys.argv[2], members=ordinary + hardlinks, numeric_owner=True, filter=checked)
 LDNMP_RESTORE_TREE
@@ -1174,7 +1178,17 @@ ldnmp_full_restore() (
   [[ ${root##*/} = web && ! -L $root && ! -L $root/docker-compose.yml ]] || return 1
   archive=$(realpath -e -- "$archive") && cd -- "${root%/*}" || return 1
   exec 8>/run/kejilion-ldnmp-update.lock && flock -n 8 || return 1
-  work=$(mktemp -d "${root%/*}/.kejilion-restore.XXXXXXXX") || return 1
+  work="${root%/*}/.kejilion-LDNMP.restore"
+  if [ -e "$work" ] || [ -L "$work" ]; then
+    printf '已有还原工作目录：%s。请先核对并处理，未覆盖或停止环境。\n' "$work" >&2
+    return 1
+  fi
+  line=$(docker image ls -q --filter 'reference=kejilion-restore/*:ldnmp') || return 1
+  if [ -n "$line" ]; then
+    echo '仍有上次 LDNMP 回滚镜像标签，请先核对是否仍在使用；未覆盖或停止环境。' >&2
+    return 1
+  fi
+  (umask 077; mkdir -- "$work") || return 1
   previous="$work/previous"
   config="$work/web/docker-compose.yml"
   old=(docker compose --project-directory "$root" -f "$root/docker-compose.yml")
@@ -1184,8 +1198,11 @@ ldnmp_full_restore() (
     trap '' INT TERM HUP
     case "$phase" in
       prepare)
-        if ((${#recovery_refs[@]})); then docker image rm "${recovery_refs[@]}" >/dev/null 2>&1 || :; fi
-        rm -rf -- "$work" ;;
+        if ((${#recovery_refs[@]})) && ! docker image rm "${recovery_refs[@]}" >/dev/null; then
+          printf '临时镜像清理失败；请检查：%s\n' "$work" >&2
+        else
+          rm -rf --one-file-system -- "$work"
+        fi ;;
       stopping|old_saved|swapped)
         if [ "$phase" = swapped ] || { [ "$phase" = old_saved ] && [ ! -e "$work/web" ] && [ -d "$root" ]; }; then
           "${old[@]}" down || recovered=n
@@ -1209,11 +1226,13 @@ ldnmp_full_restore() (
         fi
         rc=1 ;;
       complete)
-        if [ "$had_tree" = y ]; then
-          printf '旧目录已保留在：%s；复原用 Compose：%s\n' "$previous" "$work/rollback.yml"
+        if { ((${#recovery_refs[@]} == 0)) || docker image rm "${recovery_refs[@]}" >/dev/null; } &&
+           rm -rf --one-file-system -- "$work" && [ ! -e "$work" ]; then
+          echo '还原成功，已清理临时回滚目录和镜像标签。'
         else
-          rm -rf -- "$work"
-        fi ;;
+          printf '还原已成功，但临时回滚资料清理未完成：%s\n' "$work" >&2
+        fi
+        : ;;
     esac
     return "$rc"
   }
@@ -1249,7 +1268,7 @@ LDNMP_RESTORE_MOUNTS
       line=$(docker inspect --type container -f '{{.Image}} {{.State.Status}}' "$cid") || return 1
       read -r image status <<< "$line"
       case "$status" in running) running+=("$service") ;; exited|created) ;; *) return 1 ;; esac
-      ref="kejilion-restore/$service:${work##*.}"
+      ref="kejilion-restore/$service:ldnmp"
       case "$service" in
         php|php74) docker commit --pause=false "$cid" "$ref" >/dev/null || return 1 ;;
         *) docker image tag "$image" "$ref" || return 1 ;;
