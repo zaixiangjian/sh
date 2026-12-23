@@ -732,7 +732,7 @@ ldnmp_detect_current_versions() {
   [ -n "$cur_php" ] && echo "当前 PHP：$cur_php"
 }
 
-# 新安装沿用一次选择；完整还原和完整更新分别选择两套 PHP 的 ionCube。
+# 两套 PHP 分别选择 ionCube。
 ldnmp_select_ioncube() {
   local answer scope="${1:-main}" prompt
   ldnmp_selected_ioncube="n"
@@ -751,6 +751,10 @@ ldnmp_select_ioncube() {
       *) echo "输入无效，请按提示选择。" ;;
     esac
   done
+}
+
+ldnmp_select_install_php74_ioncube() {
+  ldnmp_install_php74_ioncube=$(ldnmp_select_ioncube php74 >&2 && printf '%s' "$ldnmp_selected_ioncube")
 }
 
 ldnmp_apply_ioncube() {
@@ -1616,8 +1620,8 @@ install_ldnmp() {
 
 
 	  for service in php php74; do
-	    if [ "$service" = php74 ] && [ -n "${ldnmp_restore_php74_ioncube:-}" ]; then
-	      ldnmp_selected_ioncube="$ldnmp_restore_php74_ioncube" ldnmp_apply_ioncube "$service" || { echo "LDNMP 的 $service/ionCube 配置失败，未确认安装完成。"; return 1; }
+	    if [ "$service" = php74 ]; then
+	      ldnmp_selected_ioncube="${ldnmp_install_php74_ioncube:-n}" ldnmp_apply_ioncube "$service" || { echo "LDNMP 的 $service/ionCube 配置失败，未确认安装完成。"; return 1; }
 	    else
 	      ldnmp_apply_ioncube "$service" || { echo "LDNMP 的 $service/ionCube 配置失败，未确认安装完成。"; return 1; }
 	    fi
@@ -2077,6 +2081,7 @@ ldnmp_activate_php_site() {
 
 ldnmp_expand_nginx_only() (
   local existing="$1" service id identity state candidate digest dir contents mounts model
+  local ldnmp_install_php74_ioncube=n
   local compose=/home/web/docker-compose.yml marker=/home/web/.kejilion-install-expand
   local -a dc=(docker compose --project-directory /home/web -f "$compose")
   [ -f "$compose" ] && grep -qx nginx <<< "$existing" || return 1
@@ -2113,7 +2118,7 @@ for path in ("/run/php", "/run/php74"):
       [ "$identity" = "/home/web|$compose|$service" ] || return 1
     done
     echo '继续补装 LDNMP，保留现有配置和数据库凭据。'
-    ldnmp_select_ioncube || return 1
+    ldnmp_select_ioncube && ldnmp_select_install_php74_ioncube || return 1
   else
     [ ! -e "$marker" ] && [ ! -L "$marker" ] || return 1
     [ ! -e /home/web/.kejilion-install-socket ] && [ ! -L /home/web/.kejilion-install-socket ] || return 1
@@ -2127,6 +2132,7 @@ for path in ("/run/php", "/run/php74"):
     local ldnmp_selected_php74_version=
     ldnmp_select_versions || return 1
     ldnmp_select_php74_version || return 1
+    ldnmp_select_install_php74_ioncube || return 1
     candidate=$(mktemp /home/web/.kejilion-expand.XXXXXX) || return 1
     trap 'rm -f -- "$candidate"' EXIT
     cp -- "$compose" "$candidate" &&
@@ -2146,6 +2152,7 @@ for path in ("/run/php", "/run/php74"):
 
 ldnmp_install_entry() (
   local mode="$1" existing image result ldnmp_selected_php74_version=
+  local ldnmp_install_php74_ioncube=n
   case "$mode" in socket|nginx) ;; *) return 1 ;; esac
   exec 8>/run/kejilion-ldnmp-update.lock || return 1
   flock -n 8 || { echo '已有 LDNMP 安装或更新正在进行。'; return 1; }
@@ -2165,7 +2172,7 @@ ldnmp_install_entry() (
       echo '检测到完整环境组件，未继续仅安装 Nginx。'; return 1
     fi
     echo '继续未完成的安装，保留现有配置和数据库凭据。'
-    if [ "$mode" = socket ]; then ldnmp_select_ioncube || return 1; fi
+    if [ "$mode" = socket ]; then ldnmp_select_ioncube && ldnmp_select_install_php74_ioncube || return 1; fi
   else
     if [ -e /home/web/docker-compose.yml ] || grep -Eq '^(nginx|mysql|redis|php|php74)$' <<< "$existing"; then
       echo '已有 LDNMP 配置或容器，未覆盖；更新请使用 10 → 37。'; return 1
@@ -2175,7 +2182,7 @@ ldnmp_install_entry() (
     existing=$(docker container ls -a --format '{{.Names}}') || return 1
     if grep -Eq '^(nginx|mysql|redis|php|php74)$' <<< "$existing"; then return 1; fi
     if [ "$mode" = socket ]; then
-      ldnmp_select_versions && ldnmp_select_php74_version || return 1
+      ldnmp_select_versions && ldnmp_select_php74_version && ldnmp_select_install_php74_ioncube || return 1
     fi
     install_ldnmp_conf "$mode" || return 1
   fi
@@ -6884,7 +6891,7 @@ linux_ldnmp() {
 			  echo "还原失败：/home/web 不能是符号链接。"
 			  break
 		  fi
-		  local ldnmp_selected_php74_version= ldnmp_restore_php74_ioncube
+		  local ldnmp_selected_php74_version= ldnmp_install_php74_ioncube=n
 		  if ! ldnmp_validate_restore_socket "$filename" >/dev/null; then
 			  echo '完整还原仅支持 Host + Unix Socket 备份；未停止容器或改动现有目录。'
 			  break_end
@@ -6893,7 +6900,7 @@ linux_ldnmp() {
 		  echo "还原全站数据会使用备份中的 MySQL 数据目录，建议选择与备份创建时相同的 MySQL 主版本。"
 		  ldnmp_select_versions || { echo "已取消环境版本选择。"; break; }
 		  ldnmp_select_php74_version || { echo '已取消第二套 PHP 版本选择，未停止原环境。'; break; }
-		  if ! ldnmp_restore_php74_ioncube=$(ldnmp_select_ioncube php74 >&2 && printf '%s' "$ldnmp_selected_ioncube"); then
+		  if ! ldnmp_select_install_php74_ioncube; then
 		    echo '已取消第二套 PHP 的 ionCube 选择，未停止原环境。'; break
 		  fi
 		  install_dependency && command -v tar >/dev/null && install_docker || { echo '还原依赖准备失败，未停止原环境。'; break; }
