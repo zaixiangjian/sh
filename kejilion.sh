@@ -1,5 +1,5 @@
 #!/bin/bash
-sh_v="0.1.7"
+sh_v="0.1.8"
 
 bai='\033[0m'
 hui='\e[37m'
@@ -829,8 +829,10 @@ ldnmp_apply_versions() {
   local mysql_version="${1:-$ldnmp_selected_mysql_version}"
   local php_version="${2:-$ldnmp_selected_php_version}"
   local compose_file="${3:-/home/web/docker-compose.yml}"
+  local php74_version="${4:-}"
   ldnmp_compose_set_image mysql "mysql:${mysql_version}" "$compose_file" || return 1
   ldnmp_compose_set_image php "php:${php_version}-fpm-alpine" "$compose_file" || return 1
+  [ -z "$php74_version" ] || ldnmp_compose_set_image php74 "php:${php74_version}-fpm-alpine" "$compose_file" || return 1
   ldnmp_compose_set_image nginx "nginx:alpine" "$compose_file" || return 1
   ldnmp_compose_set_image redis "redis:alpine" "$compose_file"
 }
@@ -840,6 +842,7 @@ ldnmp_show_default_versions() {
   echo -e "2. mysql：${gl_hong}默认${ldnmp_default_mysql_version}${gl_bai}"
   echo -e "3. php：${gl_hong}默认${ldnmp_default_php_version}，可选 8.4/8.5${gl_bai}"
   echo -e "4. redis：${gl_lv}最新${gl_bai}"
+  echo -e "5. php74：${gl_hong}默认${ldnmp_default_php74_version}${gl_bai}"
   echo "------------------------"
 }
 # Nginx 文件日志按大小轮转：保留份数不含当前日志；修改后安装/更新 nginx 生效。
@@ -998,7 +1001,7 @@ install_ldnmp_conf() {
         [ -s "$stage/nginx.conf" ] && [ -s "$stage/conf.d/default.conf" ] && default_server_ssl "$stage/certs" || return 1
       ldnmp_generate_mysql_credentials || return 1
       sed -Ei -e "s#^([[:blank:]]+MYSQL_ROOT_PASSWORD:[[:blank:]]*).*#\1$dbrootpasswd#" -e "s#^([[:blank:]]+MYSQL_USER:[[:blank:]]*).*#\1$dbuse#" -e "s#^([[:blank:]]+MYSQL_PASSWORD:[[:blank:]]*).*#\1$dbusepasswd#" "$candidate" &&
-        ldnmp_apply_versions "$ldnmp_selected_mysql_version" "$ldnmp_selected_php_version" "$candidate" &&
+        ldnmp_apply_versions "$ldnmp_selected_mysql_version" "$ldnmp_selected_php_version" "$candidate" "${ldnmp_selected_php74_version:-}" &&
         ldnmp_validate_socket_compose "$candidate" || return 1
       [ ! -L /home/web ] && [ ! -e /home/web/docker-compose.yml ] && [ ! -L /home/web/docker-compose.yml ] || return 1
       for dir in html mysql certs conf.d redis log log/nginx letsencrypt letsencrypt/.well-known letsencrypt/.well-known/acme-challenge; do
@@ -1106,41 +1109,20 @@ except (OSError, ValueError, tarfile.TarError) as exc:
 LDNMP_RESTORE_CHECK
   ldnmp_validate_socket_compose "$candidate" || return 1
   ldnmp_prepare_php_socket_binds "$candidate" "$probe" php php74 || return 1
-  if [ "${2:-}" = php74-image ]; then
-    (set -o pipefail; docker compose -f "$candidate" config --format json | python3 -c '
+  (set -o pipefail; docker compose -f "$candidate" config --format json | python3 -c '
 import json,sys
 image=json.load(sys.stdin)["services"]["php74"].get("image")
 if not image:
     sys.exit("备份没有明确指定 php74 镜像。")
-print(image)
 ')
-  fi
 )
 
-ldnmp_select_restore_php74_image() {
-  local archived="$1" detected= entered live_meta live_ref live_id archive_id version
-  local official_pattern='^((docker\.io/)?library/|docker\.io/)?php:([0-9]+\.[0-9]+)-fpm-alpine([0-9]+\.[0-9]+)?$'
-  local version_pattern='^[0-9]{1,2}\.[0-9]{1,2}$'
-  ldnmp_restore_php74_image=
-  if [[ "$archived" =~ $official_pattern ]]; then
-    detected=${BASH_REMATCH[3]}
-  elif live_meta=$(docker inspect -f '{{.Config.Image}} {{.Image}}' php74 2>/dev/null) &&
-       archive_id=$(docker image inspect -f '{{.Id}}' "$archived" 2>/dev/null); then
-    read -r live_ref live_id <<< "$live_meta"
-    if [ "$archived" = "$live_ref" ] && [ "$archive_id" = "$live_id" ] &&
-       version=$(docker exec php74 php -n -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;' 2>/dev/null) &&
-       [[ "$version" =~ $version_pattern ]]; then
-      detected=$version
-    fi
-  fi
-  printf '备份中的第二套 PHP 镜像：%s\n' "$archived"
-  local default_version="${detected:-$ldnmp_default_php74_version}"
-  read -e -r -p "请输入第二套 PHP 版本（服务名 php74，回车默认 $default_version）：" entered || return 1
-  version=${entered:-$default_version}
-  [[ "$version" =~ $version_pattern ]] || { echo 'PHP 版本格式无效，请填写主次版本，例如 8.2。' >&2; return 1; }
-  ldnmp_restore_php74_image="php:${version}-fpm-alpine"
-  if ! docker image inspect "$ldnmp_restore_php74_image" >/dev/null 2>&1; then
-    docker pull "$ldnmp_restore_php74_image" || { echo '第二套 PHP 镜像拉取失败，未停止原环境。' >&2; return 1; }
+ldnmp_prepare_restore_php74_image() {
+  local image
+  ldnmp_select_php74_version || return 1
+  image="php:${ldnmp_selected_php74_version}-fpm-alpine"
+  if ! docker image inspect "$image" >/dev/null 2>&1; then
+    docker pull "$image" || { echo '第二套 PHP 镜像拉取失败，未停止原环境。' >&2; return 1; }
   fi
 }
 
@@ -1270,8 +1252,41 @@ ldnmp_convert_site_fastcgi() {
   return 0
 }
 
+ldnmp_append_php_install_steps() {
+  local service="$1" module setting
+  case "$service" in php|php74) ;; *) return 1 ;; esac
+  commands+=("docker exec $service install-php-extensions imagick")
+  for module in mysqli pdo_mysql gd intl zip exif bcmath opcache redis; do
+    commands+=("docker exec $service install-php-extensions $module > /dev/null 2>&1")
+  done
+  for setting in upload_max_filesize:50M:uploads post_max_size:50M:post memory_limit:256M:memory \
+    max_execution_time:1200:max_execution_time max_input_time:600:max_input_time max_input_vars:3000:max_input_vars; do
+    local key="${setting%%:*}" value="${setting#*:}" file="${setting##*:}"
+    value="${value%:*}"
+    case "$key" in upload_max_filesize|post_max_size) value+=' ' ;; esac
+    commands+=("docker exec $service sh -c 'echo \"$key=$value\" > /usr/local/etc/php/conf.d/$file.ini' > /dev/null 2>&1")
+  done
+  commands+=(
+    "[ '$pending' = expand ] || docker exec $service chmod -R 777 /var/www/html"
+    "docker restart $service > /dev/null 2>&1"
+  )
+}
+
+ldnmp_install_container_php_extension_installer() (
+  local work service
+  work=$(mktemp -d) || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  ldnmp_fetch_latest_php_extension_installer "$work" >/dev/null || return 1
+  for service in php php74; do
+    docker cp "$work/install-php-extensions" "$service:/usr/local/bin/install-php-extensions" &&
+      docker exec "$service" chmod +x /usr/local/bin/install-php-extensions || return 1
+  done
+)
+
 install_ldnmp() {
   local service pending="${1:-}"
+  local total_commands i command percentage completed remaining progressBar j
+  local -a commands=()
 	  ldnmp_validate_socket_compose /home/web/docker-compose.yml || return 1
 	  ldnmp_prepare_php_socket_binds /home/web/docker-compose.yml /home/web php php74 || return 1
 	  ldnmp_refresh_install_pending "$pending" || return 1
@@ -1296,11 +1311,14 @@ install_ldnmp() {
 	    ldnmp_convert_site_fastcgi /home/web/conf.d || return 1
 	    docker compose up -d || return 1
 	  fi
+	  ldnmp_install_container_php_extension_installer || {
+	    echo 'PHP 扩展安装器获取、校验或复制失败，未继续安装扩展。' >&2
+	    return 1
+	  }
 	  clear
 	  echo "正在配置LDNMP环境，请耐心稍等……"
 
 	  # 定义要执行的命令
-	  commands=()
 	  if [ "$pending" != expand ]; then
 	    commands+=(
 		  "docker exec nginx chmod -R 777 /var/www/html > /dev/null 2>&1"
@@ -1315,79 +1333,12 @@ install_ldnmp() {
 
 		  "docker exec php apk update > /dev/null 2>&1"
 		  "docker exec php74 apk update > /dev/null 2>&1"
+	  )
+	  for service in php php74; do
+	    ldnmp_append_php_install_steps "$service" || return 1
+	  done
 
-		  # php安装包管理
-		  "curl -sL ${gh_proxy}https://github.com/mlocati/docker-php-extension-installer/releases/latest/download/install-php-extensions -o /usr/local/bin/install-php-extensions > /dev/null 2>&1"
-		  "docker exec php mkdir -p /usr/local/bin/ > /dev/null 2>&1"
-		  "docker exec php74 mkdir -p /usr/local/bin/ > /dev/null 2>&1"
-		  "docker cp /usr/local/bin/install-php-extensions php:/usr/local/bin/ > /dev/null 2>&1"
-		  "docker cp /usr/local/bin/install-php-extensions php74:/usr/local/bin/ > /dev/null 2>&1"
-		  "docker exec php chmod +x /usr/local/bin/install-php-extensions > /dev/null 2>&1"
-		  "docker exec php74 chmod +x /usr/local/bin/install-php-extensions > /dev/null 2>&1"
-
-		  # php安装扩展
-		  "docker exec php sh -c '\
-					apk add --no-cache imagemagick imagemagick-dev \
-					&& apk add --no-cache git autoconf gcc g++ make pkgconfig \
-					&& rm -rf /tmp/imagick \
-					&& git clone ${gh_proxy}https://github.com/Imagick/imagick /tmp/imagick \
-					&& cd /tmp/imagick \
-					&& phpize \
-					&& ./configure \
-					&& make \
-					&& make install \
-					&& echo 'extension=imagick.so' > /usr/local/etc/php/conf.d/imagick.ini \
-					&& rm -rf /tmp/imagick' > /dev/null 2>&1"
-
-
-		  "docker exec php install-php-extensions imagick > /dev/null 2>&1"
-		  "docker exec php install-php-extensions mysqli > /dev/null 2>&1"
-		  "docker exec php install-php-extensions pdo_mysql > /dev/null 2>&1"
-		  "docker exec php install-php-extensions gd > /dev/null 2>&1"
-		  "docker exec php install-php-extensions intl > /dev/null 2>&1"
-		  "docker exec php install-php-extensions zip > /dev/null 2>&1"
-		  "docker exec php install-php-extensions exif > /dev/null 2>&1"
-		  "docker exec php install-php-extensions bcmath > /dev/null 2>&1"
-		  "docker exec php install-php-extensions opcache > /dev/null 2>&1"
-		  "docker exec php install-php-extensions redis > /dev/null 2>&1"
-
-
-		  # php配置参数
-		  "docker exec php sh -c 'echo \"upload_max_filesize=50M \" > /usr/local/etc/php/conf.d/uploads.ini' > /dev/null 2>&1"
-		  "docker exec php sh -c 'echo \"post_max_size=50M \" > /usr/local/etc/php/conf.d/post.ini' > /dev/null 2>&1"
-		  "docker exec php sh -c 'echo \"memory_limit=256M\" > /usr/local/etc/php/conf.d/memory.ini' > /dev/null 2>&1"
-		  "docker exec php sh -c 'echo \"max_execution_time=1200\" > /usr/local/etc/php/conf.d/max_execution_time.ini' > /dev/null 2>&1"
-		  "docker exec php sh -c 'echo \"max_input_time=600\" > /usr/local/etc/php/conf.d/max_input_time.ini' > /dev/null 2>&1"
-		  "docker exec php sh -c 'echo \"max_input_vars=3000\" > /usr/local/etc/php/conf.d/max_input_vars.ini' > /dev/null 2>&1"
-
-		  # php重启
-		  "[ '$pending' = expand ] || docker exec php chmod -R 777 /var/www/html"
-		  "docker restart php > /dev/null 2>&1"
-
-		  # php7.4安装扩展
-		  "docker exec php74 install-php-extensions imagick > /dev/null 2>&1"
-		  "docker exec php74 install-php-extensions mysqli > /dev/null 2>&1"
-		  "docker exec php74 install-php-extensions pdo_mysql > /dev/null 2>&1"
-		  "docker exec php74 install-php-extensions gd > /dev/null 2>&1"
-		  "docker exec php74 install-php-extensions intl > /dev/null 2>&1"
-		  "docker exec php74 install-php-extensions zip > /dev/null 2>&1"
-		  "docker exec php74 install-php-extensions exif > /dev/null 2>&1"
-		  "docker exec php74 install-php-extensions bcmath > /dev/null 2>&1"
-		  "docker exec php74 install-php-extensions opcache > /dev/null 2>&1"
-		  "docker exec php74 install-php-extensions redis > /dev/null 2>&1"
-
-		  # php7.4配置参数
-		  "docker exec php74 sh -c 'echo \"upload_max_filesize=50M \" > /usr/local/etc/php/conf.d/uploads.ini' > /dev/null 2>&1"
-		  "docker exec php74 sh -c 'echo \"post_max_size=50M \" > /usr/local/etc/php/conf.d/post.ini' > /dev/null 2>&1"
-		  "docker exec php74 sh -c 'echo \"memory_limit=256M\" > /usr/local/etc/php/conf.d/memory.ini' > /dev/null 2>&1"
-		  "docker exec php74 sh -c 'echo \"max_execution_time=1200\" > /usr/local/etc/php/conf.d/max_execution_time.ini' > /dev/null 2>&1"
-		  "docker exec php74 sh -c 'echo \"max_input_time=600\" > /usr/local/etc/php/conf.d/max_input_time.ini' > /dev/null 2>&1"
-		  "docker exec php74 sh -c 'echo \"max_input_vars=3000\" > /usr/local/etc/php/conf.d/max_input_vars.ini' > /dev/null 2>&1"
-
-		  # php7.4重启
-		  "[ '$pending' = expand ] || docker exec php74 chmod -R 777 /var/www/html"
-		  "docker restart php74 > /dev/null 2>&1"
-
+	  commands+=(
 		  # redis调优
 		  "docker exec redis redis-cli CONFIG SET maxmemory 512mb > /dev/null 2>&1"
 		  "docker exec redis redis-cli CONFIG SET maxmemory-policy allkeys-lru > /dev/null 2>&1"
@@ -1927,12 +1878,15 @@ for path in ("/run/php", "/run/php74"):
       [ -d "$dir" ] && contents=$(find "$dir" -mindepth 1 -maxdepth 1 -print -quit) && [ -z "$contents" ] || return 1
     done
     echo '检测到仅安装的 Nginx，将保留 Nginx 和站点配置，补装 MySQL、Redis 和 PHP。'
+    local ldnmp_selected_php74_version=
     ldnmp_select_versions || return 1
+    ldnmp_select_php74_version || return 1
     candidate=$(mktemp /home/web/.kejilion-expand.XXXXXX) || return 1
     trap 'rm -f -- "$candidate"' EXIT
     cp -- "$compose" "$candidate" &&
       ldnmp_compose_set_image mysql "mysql:${ldnmp_selected_mysql_version}" "$candidate" &&
       ldnmp_compose_set_image php "php:${ldnmp_selected_php_version}-fpm-alpine" "$candidate" &&
+      ldnmp_compose_set_image php74 "php:${ldnmp_selected_php74_version}-fpm-alpine" "$candidate" &&
       ldnmp_validate_socket_compose "$candidate" || return 1
     digest=$(sha256sum "$candidate") || return 1
     (umask 077; set -o noclobber; printf '%s\n' "${digest%% *}" > "$marker") || return 1
@@ -1945,7 +1899,7 @@ for path in ("/run/php", "/run/php74"):
 )
 
 ldnmp_install_entry() (
-  local mode="$1" existing image result
+  local mode="$1" existing image result ldnmp_selected_php74_version=
   case "$mode" in socket|nginx) ;; *) return 1 ;; esac
   exec 8>/run/kejilion-ldnmp-update.lock || return 1
   flock -n 8 || { echo '已有 LDNMP 安装或更新正在进行。'; return 1; }
@@ -1974,7 +1928,9 @@ ldnmp_install_entry() (
     install_dependency && install_docker && install_certbot || return 1
     existing=$(docker container ls -a --format '{{.Names}}') || return 1
     if grep -Eq '^(nginx|mysql|redis|php|php74)$' <<< "$existing"; then return 1; fi
-    if [ "$mode" = socket ]; then ldnmp_select_versions || return 1; fi
+    if [ "$mode" = socket ]; then
+      ldnmp_select_versions && ldnmp_select_php74_version || return 1
+    fi
     install_ldnmp_conf "$mode" || return 1
   fi
   if [ "$mode" = socket ]; then install_ldnmp socket; return $?; fi
@@ -1989,20 +1945,50 @@ ldnmp_install_entry() (
   rm -f -- /home/web/.kejilion-install-nginx
 )
 
+ldnmp_fetch_latest_php_extension_installer() (
+  set -o pipefail
+  local dir="$1" metadata release asset_url installer_sha asset="$1/install-php-extensions"
+  mkdir -p -- "$dir" || return 1
+  if [ ! -f "$asset" ]; then
+    metadata=$(curl -fsSL --connect-timeout 8 --max-time 30 \
+      https://api.github.com/repos/mlocati/docker-php-extension-installer/releases/latest | python3 -c '
+import json, re, sys
+release = json.load(sys.stdin)
+tag = release["tag_name"]
+if not re.fullmatch(r"v?[0-9]+(?:\.[0-9]+){2}", tag) or release.get("draft") or release.get("prerelease"):
+    sys.exit("无效的扩展安装器正式版。")
+assets = [asset for asset in release["assets"] if asset["name"] == "install-php-extensions"]
+url = f"https://github.com/mlocati/docker-php-extension-installer/releases/download/{tag}/install-php-extensions"
+if len(assets) != 1 or assets[0].get("browser_download_url") != url:
+    sys.exit("未找到官方扩展安装器资产。")
+digest = assets[0].get("digest") or ""
+if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+    sys.exit("官方扩展安装器缺少有效 SHA-256。")
+print(tag, url, digest[7:])
+') || return 1
+    read -r release asset_url installer_sha <<< "$metadata"
+    trap 'rm -f -- "$asset.part"' EXIT
+    curl -fsSL --connect-timeout 8 --max-time 60 -o "$asset.part" "$asset_url" || return 1
+    printf '%s  %s\n' "$installer_sha" "$asset.part" | sha256sum -c --status || return 1
+    sh -n "$asset.part" || return 1
+    mv -T -- "$asset.part" "$asset" || return 1
+    printf 'PHP 扩展安装器：%s（SHA-256 已校验）\n' "$release" >&2
+  fi
+  sha256sum < "$asset" | cut -d ' ' -f 1
+)
+
 ldnmp_stage_php_image() {
   local service="$1" base="$2" ioncube="$3" dir="$4/php-build" key tag base_id
-  local installer_sha=2e3ad5215ea3598b74a76182d5f716a564238c79a50e936eb88ba97f885b6450
+  local installer_sha
   base_id=$(docker image inspect "$base" --format '{{.Id}}') || return 1
   [ "$base_id" = "${5:-$base_id}" ] || return 1
-  key=$(printf '%s\n' "$base" "$base_id" "$ioncube" "$installer_sha" 'ldnmp-php-v1' | sha256sum) || return 1
+  installer_sha=$(ldnmp_fetch_latest_php_extension_installer "$dir") || {
+    echo '最新 PHP 扩展安装器获取或校验失败，未切换容器。' >&2
+    return 1
+  }
+  key=$(printf '%s\n' "$base" "$base_id" "$ioncube" "$installer_sha" 'ldnmp-php-v3' | sha256sum) || return 1
   tag="kejilion-ldnmp/$service:${key:0:32}"
   if ! docker image inspect "$tag" >/dev/null 2>&1; then
-    mkdir -p -- "$dir" || return 1
-    if [ ! -f "$dir/install-php-extensions" ]; then
-      curl -fsSL --connect-timeout 8 --max-time 60 -o "$dir/install-php-extensions" \
-        https://raw.githubusercontent.com/mlocati/docker-php-extension-installer/2.13.4/install-php-extensions || return 1
-    fi
-    printf '%s  %s\n' "$installer_sha" "$dir/install-php-extensions" | sha256sum -c --status || return 1
     printf '正在预编译 %s 扩展，旧容器继续运行。\n' "$service" >&2
     docker build --pull=false --progress=plain --build-arg "PHP_BASE=$base" --build-arg "IONCUBE=$ioncube" \
       -t "$tag" -f - "$dir" >&2 <<'LDNMP_PHP_BUILD' || return 1
@@ -2473,12 +2459,12 @@ ldnmp_update_can_skip_recreate() {
   [ "$running" = "$container_id $image_id $hash" ] && ldnmp_update_readiness "$service"
 }
 
-ldnmp_select_update_php74_version() {
+ldnmp_select_php74_version() {
   local entered
   read -e -r -p "请输入第二套 PHP 版本（服务名 php74，回车默认 $ldnmp_default_php74_version）：" entered || return 1
   entered=${entered:-$ldnmp_default_php74_version}
   [[ "$entered" =~ ^[0-9]{1,2}\.[0-9]{1,2}$ ]] || { echo '第二套 PHP 版本格式无效，请填写主次版本，例如 8.2。'; return 1; }
-  ldnmp_update_php74_version=$entered
+  ldnmp_selected_php74_version=$entered
 }
 
 ldnmp_update_prepared() (
@@ -6620,23 +6606,23 @@ linux_ldnmp() {
 		  continue
 	  fi
 
-	  if [ -n "$filename" ]; then
 		  if [ -L /home/web ]; then
 			  echo "还原失败：/home/web 不能是符号链接。"
 			  break
 		  fi
-		  local archived_php74_image ldnmp_restore_php74_image ldnmp_restore_php74_ioncube
-		  if ! archived_php74_image=$(ldnmp_validate_restore_socket "$filename" php74-image); then
+		  local ldnmp_selected_php74_version= ldnmp_restore_php74_ioncube
+		  if ! ldnmp_validate_restore_socket "$filename" >/dev/null; then
 			  echo '完整还原仅支持 Host + Unix Socket 备份；未停止容器或改动现有目录。'
 			  break_end
 			  continue
 		  fi
 		  echo "还原全站数据会使用备份中的 MySQL 数据目录，建议选择与备份创建时相同的 MySQL 主版本。"
 		  ldnmp_select_versions || { echo "已取消环境版本选择。"; break; }
-		  ldnmp_select_restore_php74_image "$archived_php74_image" || { echo '第二套 PHP 未准备完成，未停止原环境。'; break; }
+		  ldnmp_prepare_restore_php74_image || { echo '第二套 PHP 未准备完成，未停止原环境。'; break; }
 		  if ! ldnmp_restore_php74_ioncube=$(ldnmp_select_ioncube php74 >&2 && printf '%s' "$ldnmp_selected_ioncube"); then
 		    echo '已取消第二套 PHP 的 ionCube 选择，未停止原环境。'; break
 		  fi
+		  install_dependency && command -v tar >/dev/null && install_docker || { echo '还原依赖准备失败，未停止原环境。'; break; }
 		  if [ -d /home/web ]; then
 			  if [ -e /home/web/docker-compose.yml ]; then
 				  (cd /home/web && docker compose down) || { echo '停止原环境失败，未清理目录。'; break; }
@@ -6648,15 +6634,9 @@ linux_ldnmp() {
 		  cd /home/ && tar --exclude='web/auto_cert_renewal.sh' --exclude='web/.auto_cert_renewal.*' -xzf "$filename" || { echo "还原失败，请检查上方错误。"; break; }
 
 		  check_port || break
-		  install_dependency
-		  install_docker
 		  install_certbot
-		  ldnmp_apply_versions || { echo 'LDNMP 版本设置失败。'; break; }
-		  ldnmp_compose_set_image php74 "$ldnmp_restore_php74_image" /home/web/docker-compose.yml || { echo '第二套 PHP 镜像设置失败。'; break; }
+		  ldnmp_apply_versions "$ldnmp_selected_mysql_version" "$ldnmp_selected_php_version" /home/web/docker-compose.yml "$ldnmp_selected_php74_version" || { echo 'LDNMP 版本设置失败。'; break; }
 		  install_ldnmp || { echo "环境配置失败，请检查上方错误。"; break; }
-	  else
-		  echo "没有找到压缩包。"
-	  fi
 
 	  ;;
 
@@ -6773,16 +6753,16 @@ linux_ldnmp() {
 				  [Yy])
 					send_stats "完整更新LDNMP环境"
 					echo "完整更新先预检，MySQL 仅允许同一版本线且不降级。"
-					local php74_services ldnmp_update_php74_version= ldnmp_update_php74_ioncube=n
+					local php74_services ldnmp_selected_php74_version= ldnmp_update_php74_ioncube=n
 					php74_services=$(docker compose -f /home/web/docker-compose.yml config --services) || { echo '无法读取 Compose 服务，未更新。'; break; }
 					local ldnmp_selected_mysql_version= ldnmp_selected_php_version= ldnmp_selected_ioncube=n
 					ldnmp_select_versions || { echo '已取消环境版本选择。'; break; }
 					if grep -Fxq php74 <<< "$php74_services"; then
-					  ldnmp_select_update_php74_version || { echo '已取消第二套 PHP 版本选择。'; break; }
+					  ldnmp_select_php74_version || { echo '已取消第二套 PHP 版本选择。'; break; }
 					  ldnmp_update_php74_ioncube=$(ldnmp_select_ioncube php74 >&2 && printf '%s' "$ldnmp_selected_ioncube") || { echo '已取消第二套 PHP 的 ionCube 选择。'; break; }
 					fi
 					ldnmp_cert_renewal_sync refresh || :
-					ldnmp_update_prepared all "$ldnmp_selected_mysql_version" "$ldnmp_selected_php_version" "$ldnmp_selected_ioncube" switch "$ldnmp_update_php74_version" "$ldnmp_update_php74_ioncube" || echo "完整更新未完成，请检查上方错误。"
+					ldnmp_update_prepared all "$ldnmp_selected_mysql_version" "$ldnmp_selected_php_version" "$ldnmp_selected_ioncube" switch "$ldnmp_selected_php74_version" "$ldnmp_update_php74_ioncube" || echo "完整更新未完成，请检查上方错误。"
 					;;
 				  *)
 					;;
@@ -6793,10 +6773,10 @@ linux_ldnmp() {
 			  phpmyadmin_upgrade || echo 'phpMyAdmin 更新未完成，请检查上方错误。'
 				  ;;
 			  7)
-			  local ldnmp_update_php74_version
-			  ldnmp_select_update_php74_version || break
+			  local ldnmp_selected_php74_version=
+			  ldnmp_select_php74_version || break
 			  ldnmp_select_ioncube php74 || break
-			  ldnmp_update_prepared php74 '' '' "$ldnmp_selected_ioncube" switch "$ldnmp_update_php74_version" "$ldnmp_selected_ioncube" || echo "更新 php74 失败，请检查上方错误。"
+			  ldnmp_update_prepared php74 '' '' "$ldnmp_selected_ioncube" switch "$ldnmp_selected_php74_version" "$ldnmp_selected_ioncube" || echo "更新 php74 失败，请检查上方错误。"
 				  ;;
 
 			  8)
