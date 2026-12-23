@@ -1117,14 +1117,164 @@ if not image:
 ')
 )
 
-ldnmp_prepare_restore_php74_image() {
+ldnmp_pull_stack_images() {
   local image
-  ldnmp_select_php74_version || return 1
-  image="php:${ldnmp_selected_php74_version}-fpm-alpine"
-  if ! docker image inspect "$image" >/dev/null 2>&1; then
-    docker pull "$image" || { echo '第二套 PHP 镜像拉取失败，未停止原环境。' >&2; return 1; }
-  fi
+  for image in nginx:alpine "mysql:$1" "php:$2-fpm-alpine" "php:$3-fpm-alpine" redis:alpine; do
+    docker pull "$image" || return 1
+  done
 }
+
+ldnmp_extract_restore_tree() {
+  python3 - "$1" "$2" <<'LDNMP_RESTORE_TREE'
+import posixpath, sys, tarfile
+
+def path(name):
+    name = name.removeprefix('./').rstrip('/')
+    if (name != 'web' and not name.startswith('web/')) or any(p in ('', '.', '..') for p in name.split('/')):
+        raise ValueError('备份包含无效路径')
+    return name
+
+with tarfile.open(sys.argv[1], 'r:gz') as archive:
+    entries = {}
+    for item in archive:
+        name = path(item.name)
+        relative = name.removeprefix('web/').split('/')[0]
+        if relative == 'auto_cert_renewal.sh' or relative.startswith(('.auto_cert_renewal.', '.kejilion-update.work')):
+            continue
+        if name in entries or not (item.isdir() or item.isfile() or item.issym() or item.islnk()):
+            raise ValueError(f'重复或不支持的成员：{name}')
+        entries[name] = item
+    if 'web' not in entries or not entries['web'].isdir() or 'web/docker-compose.yml' not in entries or not entries['web/docker-compose.yml'].isfile():
+        raise ValueError('备份缺少 web 目录或 Compose 文件')
+    for name, item in entries.items():
+        parent = posixpath.dirname(name)
+        while parent:
+            if parent in entries and not entries[parent].isdir():
+                raise ValueError(f'成员经过非目录父路径：{name}')
+            parent = posixpath.dirname(parent)
+        if item.issym() and not posixpath.normpath(posixpath.join(posixpath.dirname(name), item.linkname)).startswith('web/'):
+            raise ValueError(f'符号链接指向网站目录外：{name}')
+        if item.islnk() and (path(item.linkname) not in entries or not entries[path(item.linkname)].isfile()):
+            raise ValueError(f'硬链接缺少普通文件目标：{name}')
+    def checked(item, destination):
+        tarfile.data_filter(item, destination)
+        if item.islnk():
+            return item.replace(mode=entries[path(item.linkname)].mode & 0o777)
+        return item.replace(mode=item.mode & 0o777)
+    ordinary = [item for item in entries.values() if not item.islnk()]
+    hardlinks = [item for item in entries.values() if item.islnk()]
+    archive.extractall(sys.argv[2], members=ordinary + hardlinks, numeric_owner=True, filter=checked)
+LDNMP_RESTORE_TREE
+}
+
+ldnmp_full_restore() (
+  local archive="$1" extension_version="$2" root="${3:-/home/web}" work previous config service cid image status ref line
+  local phase=prepare had_tree=n had_compose=n
+  local -a running=() old=() recovery_refs=()
+  [[ ${root##*/} = web && ! -L $root && ! -L $root/docker-compose.yml ]] || return 1
+  archive=$(realpath -e -- "$archive") && cd -- "${root%/*}" || return 1
+  exec 8>/run/kejilion-ldnmp-update.lock && flock -n 8 || return 1
+  work=$(mktemp -d "${root%/*}/.kejilion-restore.XXXXXXXX") || return 1
+  previous="$work/previous"
+  config="$work/web/docker-compose.yml"
+  old=(docker compose --project-directory "$root" -f "$root/docker-compose.yml")
+  ldnmp_finish_full_restore() {
+    local rc=$? recovered=y
+    trap - EXIT
+    trap '' INT TERM HUP
+    case "$phase" in
+      prepare)
+        if ((${#recovery_refs[@]})); then docker image rm "${recovery_refs[@]}" >/dev/null 2>&1 || :; fi
+        rm -rf -- "$work" ;;
+      stopping|old_saved|swapped)
+        if [ "$phase" = swapped ] || { [ "$phase" = old_saved ] && [ ! -e "$work/web" ] && [ -d "$root" ]; }; then
+          "${old[@]}" down || recovered=n
+          if [ "$recovered" = y ]; then mv -T -- "$root" "$work/failed" || recovered=n; fi
+        fi
+        if [ "$recovered" = y ] && [ -d "$previous" ]; then mv -T -- "$previous" "$root" || recovered=n; fi
+        if [ "$recovered" = y ] && [ "$had_compose" = y ]; then
+          cp -p -- "$work/rollback.yml" "$root/.kejilion-restore-compose" &&
+            mv -fT -- "$root/.kejilion-restore-compose" "$root/docker-compose.yml" || recovered=n
+          if [ "$recovered" = y ] && ((${#running[@]})); then
+            "${old[@]}" up -d --no-deps --no-build --pull never "${running[@]}" || recovered=n
+            if [ "$recovered" = y ]; then
+              for service in "${running[@]}"; do ldnmp_update_readiness "$service" || recovered=n; done
+            fi
+          fi
+        fi
+        if [ "$recovered" = y ]; then
+          printf '还原失败，原目录和原运行服务已恢复；恢复资料：%s\n' "$work" >&2
+        else
+          printf '还原失败，自动回滚未确认；请保留并检查：%s\n' "$work" >&2
+        fi
+        rc=1 ;;
+      complete)
+        if [ "$had_tree" = y ]; then
+          printf '旧目录已保留在：%s；复原用 Compose：%s\n' "$previous" "$work/rollback.yml"
+        else
+          rm -rf -- "$work"
+        fi ;;
+    esac
+    return "$rc"
+  }
+  trap ldnmp_finish_full_restore EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  ldnmp_extract_restore_tree "$archive" "$work" || return 1
+  ldnmp_apply_versions "$ldnmp_selected_mysql_version" "$ldnmp_selected_php_version" "$config" "$ldnmp_selected_php74_version" || return 1
+  ldnmp_validate_socket_compose "$config" && ldnmp_prepare_php_socket_binds "$config" "$work/web" php php74 || return 1
+  docker compose --project-directory "$work/web" -f "$config" config --format json > "$work/candidate.json" || return 1
+  python3 - "$work/candidate.json" "$work/web" <<'LDNMP_RESTORE_MOUNTS' || return 1
+import json, pathlib, sys
+services = json.load(open(sys.argv[1]))['services']
+root = pathlib.Path(sys.argv[2]).resolve()
+for name, target in (('mysql', '/var/lib/mysql'), ('redis', '/data')):
+    mounts = [v for v in services[name].get('volumes', []) if v['target'] == target]
+    if len(mounts) != 1 or mounts[0]['type'] != 'bind' or not pathlib.Path(mounts[0]['source']).resolve().is_relative_to(root):
+        sys.exit(f'{name} 的数据必须随备份还原到独立目录，未停止原环境。')
+    if not pathlib.Path(mounts[0]['source']).is_dir():
+        sys.exit(f'备份缺少 {name} 数据目录，未停止原环境。')
+LDNMP_RESTORE_MOUNTS
+  [ ! -d "$root" ] || had_tree=y
+  if [ -f "$root/docker-compose.yml" ]; then
+    had_compose=y
+    cp -p -- "$root/docker-compose.yml" "$work/rollback.yml" || return 1
+    "${old[@]}" config --services > "$work/services" || return 1
+    while IFS= read -r service; do
+      case "$service" in nginx|mysql|redis|php|php74) ;; *) echo "原 Compose 含额外服务：$service，未停止环境。" >&2; return 1 ;; esac
+      cid=$("${old[@]}" ps -a -q --no-trunc "$service") || return 1
+      [ -n "$cid" ] || continue
+      [[ "$cid" =~ ^[a-f0-9]{64}$ ]] || return 1
+      line=$(docker inspect --type container -f '{{.Image}} {{.State.Status}}' "$cid") || return 1
+      read -r image status <<< "$line"
+      case "$status" in running) running+=("$service") ;; exited|created) ;; *) return 1 ;; esac
+      ref="kejilion-restore/$service:${work##*.}"
+      case "$service" in
+        php|php74) docker commit --pause=false "$cid" "$ref" >/dev/null || return 1 ;;
+        *) docker image tag "$image" "$ref" || return 1 ;;
+      esac
+      recovery_refs+=("$ref")
+      ldnmp_compose_set_image "$service" "$ref" "$work/rollback.yml" || return 1
+    done < "$work/services"
+    docker compose --project-directory "$root" -f "$work/rollback.yml" config -q || return 1
+  fi
+  for line in auto_cert_renewal.sh .auto_cert_renewal.tmp; do
+    if [ -f "$root/$line" ] && [ ! -L "$root/$line" ]; then
+      cp -p -- "$root/$line" "$work/web/$line" || return 1
+    fi
+  done
+  phase=stopping
+  if [ "$had_compose" = y ]; then "${old[@]}" down || return 1; fi
+  if [ "$had_tree" = y ]; then mv -T -- "$root" "$previous" || return 1; fi
+  phase=old_saved
+  mv -T -- "$work/web" "$root" || return 1
+  phase=swapped
+  check_port && install_ldnmp '' "$extension_version" y || return 1
+  phase=complete
+  install_certbot
+  return 0
+)
 
 ldnmp_prepare_php_socket_binds() {
   # The host files are the only managed listener overrides.
@@ -1252,13 +1402,89 @@ ldnmp_convert_site_fastcgi() {
   return 0
 }
 
+ldnmp_install_latest_site_package() (
+  set -o pipefail
+  local app="$1" destination="$2" work url source
+  case "$app" in discuz|kodbox) ;; *) return 1 ;; esac
+  [ ! -e "$destination" ] && [ ! -L "$destination" ] || return 1
+  work=$(mktemp -d "${destination%/*}/.kejilion-site.XXXXXXXX") || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  case "$app" in
+    discuz) source=DiscuzTeam/DiscuzX ;;
+    kodbox) source=kalcaddle/kodbox ;;
+  esac
+  url=$(curl -fsSL --connect-timeout 8 --max-time 20 "https://api.github.com/repos/$source/releases/latest" | python3 -c '
+import json, re, sys
+app = sys.argv[1]
+release = json.load(sys.stdin)
+tag = release["tag_name"]
+if release.get("draft") or release.get("prerelease"):
+    sys.exit("未找到正式版。")
+if app == "kodbox" and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", tag):
+    print(f"https://codeload.github.com/kalcaddle/kodbox/zip/refs/tags/{tag}")
+elif app == "discuz" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tag):
+    expected = f"https://github.com/DiscuzTeam/DiscuzX/releases/download/{tag}/"
+    assets = [a["browser_download_url"] for a in release["assets"]
+              if re.fullmatch(r"Discuz_[A-Za-z0-9._-]+\.zip", a["name"])
+              and a["browser_download_url"] == expected + a["name"]]
+    if len(assets) != 1:
+        sys.exit("Discuz 正式版未提供唯一的安装 ZIP。")
+    print(assets[0])
+else:
+    sys.exit("无效的站点程序版本。")
+' "$app") || return 1
+  curl -fsSL --connect-timeout 8 --max-time 90 -o "$work/release.zip" "$url" || return 1
+  python3 - "$app" "$work" <<'LDNMP_SITE_ZIP' || return 1
+import pathlib, stat, sys, zipfile
+app, work = sys.argv[1], pathlib.Path(sys.argv[2])
+payload = work / 'payload'
+with zipfile.ZipFile(work / 'release.zip') as archive:
+    paths = set()
+    for item in archive.infolist():
+        name = pathlib.PurePosixPath(item.filename)
+        kind = stat.S_IFMT(item.external_attr >> 16)
+        if (name.is_absolute() or '..' in name.parts or '\\' in item.filename
+                or name in paths or kind not in (0, stat.S_IFREG, stat.S_IFDIR)):
+            sys.exit('安装 ZIP 含有不支持的路径或文件类型。')
+        paths.add(name)
+    archive.extractall(payload)
+if app == 'discuz':
+    if not (payload / 'upload/index.php').is_file() or not (payload / 'upload/install/index.php').is_file():
+        sys.exit('Discuz ZIP 缺少安装入口。')
+else:
+    roots = [root for root in payload.glob('kodbox-*') if (root / 'index.php').is_file()]
+    if len(roots) != 1:
+        sys.exit('可道云 ZIP 缺少唯一安装目录。')
+    roots[0].rename(payload / 'kodbox')
+LDNMP_SITE_ZIP
+  mv -nT -- "$work/payload" "$destination" && [ ! -e "$work/payload" ]
+)
+
+ldnmp_latest_redis_extension_version() (
+  set -o pipefail
+  curl -fsSL --connect-timeout 8 --max-time 20 https://pecl.php.net/rest/r/redis/allreleases.xml | python3 -c '
+import re, sys, xml.etree.ElementTree as ET
+root = ET.parse(sys.stdin).getroot()
+versions = [v for release in root.findall("{*}r")
+            if release.findtext("{*}s") == "stable"
+            for v in [release.findtext("{*}v", "")]
+            if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", v)]
+if not versions:
+    sys.exit("PECL 未返回有效的 Redis 扩展正式版。")
+print(max(versions, key=lambda v: tuple(map(int, v.split(".")))))
+'
+)
+
 ldnmp_append_php_install_steps() {
-  local service="$1" module setting
+  local service="$1" redis_version="${2:-}" module setting
   case "$service" in php|php74) ;; *) return 1 ;; esac
+  [[ "$redis_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
   commands+=("docker exec $service install-php-extensions imagick")
-  for module in mysqli pdo_mysql gd intl zip exif bcmath opcache redis; do
+  for module in mysqli pdo_mysql gd intl zip exif bcmath opcache; do
     commands+=("docker exec $service install-php-extensions $module > /dev/null 2>&1")
   done
+  # 显式版本让安装器正确禁用未安装的 phpser 支持；保留 Redis 编译错误输出。
+  commands+=("docker exec $service install-php-extensions redis-$redis_version")
   for setting in upload_max_filesize:50M:uploads post_max_size:50M:post memory_limit:256M:memory \
     max_execution_time:1200:max_execution_time max_input_time:600:max_input_time max_input_vars:3000:max_input_vars; do
     local key="${setting%%:*}" value="${setting#*:}" file="${setting##*:}"
@@ -1267,26 +1493,33 @@ ldnmp_append_php_install_steps() {
     commands+=("docker exec $service sh -c 'echo \"$key=$value\" > /usr/local/etc/php/conf.d/$file.ini' > /dev/null 2>&1")
   done
   commands+=(
-    "[ '$pending' = expand ] || docker exec $service chmod -R 777 /var/www/html"
     "docker restart $service > /dev/null 2>&1"
   )
 }
 
 ldnmp_install_container_php_extension_installer() (
   local work service
+  [ "$#" -gt 0 ] || set -- php php74
+  for service; do
+    case "$service" in php|php74) ;; *) return 1 ;; esac
+  done
   work=$(mktemp -d) || return 1
   trap 'rm -rf -- "$work"' EXIT
   ldnmp_fetch_latest_php_extension_installer "$work" >/dev/null || return 1
-  for service in php php74; do
+  for service; do
     docker cp "$work/install-php-extensions" "$service:/usr/local/bin/install-php-extensions" &&
       docker exec "$service" chmod +x /usr/local/bin/install-php-extensions || return 1
   done
 )
 
 install_ldnmp() {
-  local service pending="${1:-}"
+  local service pending="${1:-}" redis_extension_version="${2:-}" images_prepared="${3:-n}"
   local total_commands i command percentage completed remaining progressBar j
   local -a commands=()
+	  if [ -z "$redis_extension_version" ]; then
+	    redis_extension_version=$(ldnmp_latest_redis_extension_version) || { echo '无法获取 Redis 扩展最新正式版，未继续安装环境。' >&2; return 1; }
+	  fi
+	  [[ "$redis_extension_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
 	  ldnmp_validate_socket_compose /home/web/docker-compose.yml || return 1
 	  ldnmp_prepare_php_socket_binds /home/web/docker-compose.yml /home/web php php74 || return 1
 	  ldnmp_refresh_install_pending "$pending" || return 1
@@ -1296,12 +1529,18 @@ install_ldnmp() {
 	  fi
 	  ldnmp_refresh_install_pending "$pending" || return 1
 	  cd /home/web || return 1
+	  # 浮动标签也要主动拉取；扩容保留正在服务的 Nginx。
 	  if [ "$pending" = expand ]; then
-	    docker compose up -d --no-deps mysql || return 1
+	    docker compose pull --policy always mysql php php74 redis || return 1
+	  elif [ "$images_prepared" != y ]; then
+	    docker compose pull --policy always nginx mysql php php74 redis || return 1
+	  fi
+	  if [ "$pending" = expand ]; then
+	    docker compose up -d --pull never --no-deps mysql || return 1
 	    ldnmp_update_readiness mysql || return 1
-	    docker compose up -d --no-deps php php74 redis || return 1
+	    docker compose up -d --pull never --no-deps php php74 redis || return 1
 	  else
-	    docker compose up -d php php74 redis || return 1
+	    docker compose up -d --pull never php php74 redis || return 1
 	  fi
 	  for service in php php74; do
 	    ldnmp_use_official_alpine_source "$service" || { echo "$service 的 Alpine 软件源配置失败。" >&2; return 1; }
@@ -1309,7 +1548,7 @@ install_ldnmp() {
 	  done
 	  if [ "$pending" != expand ]; then
 	    ldnmp_convert_site_fastcgi /home/web/conf.d || return 1
-	    docker compose up -d || return 1
+	    docker compose up -d --pull never || return 1
 	  fi
 	  ldnmp_install_container_php_extension_installer || {
 	    echo 'PHP 扩展安装器获取、校验或复制失败，未继续安装扩展。' >&2
@@ -1320,22 +1559,10 @@ install_ldnmp() {
 
 	  # 定义要执行的命令
 	  if [ "$pending" != expand ]; then
-	    commands+=(
-		  "docker exec nginx chmod -R 777 /var/www/html > /dev/null 2>&1"
-		  "docker exec nginx mkdir -p /var/cache/nginx/proxy > /dev/null 2>&1"
-		  "docker exec nginx chmod 777 /var/cache/nginx/proxy > /dev/null 2>&1"
-		  "docker exec nginx mkdir -p /var/cache/nginx/fastcgi > /dev/null 2>&1"
-		  "docker exec nginx chmod 777 /var/cache/nginx/fastcgi > /dev/null 2>&1"
-		  "docker restart nginx > /dev/null 2>&1"
-	    )
+	    docker exec nginx install -d -o nginx -g nginx -m 0750 /var/cache/nginx /var/cache/nginx/proxy || return 1
 	  fi
-	  commands+=(
-
-		  "docker exec php apk update > /dev/null 2>&1"
-		  "docker exec php74 apk update > /dev/null 2>&1"
-	  )
 	  for service in php php74; do
-	    ldnmp_append_php_install_steps "$service" || return 1
+	    ldnmp_append_php_install_steps "$service" "$redis_extension_version" || return 1
 	  done
 
 	  commands+=(
@@ -1979,27 +2206,29 @@ print(tag, url, digest[7:])
 
 ldnmp_stage_php_image() {
   local service="$1" base="$2" ioncube="$3" dir="$4/php-build" key tag base_id
-  local installer_sha
+  local installer_sha redis_version="${6:-}"
+  [[ "$redis_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
   base_id=$(docker image inspect "$base" --format '{{.Id}}') || return 1
   [ "$base_id" = "${5:-$base_id}" ] || return 1
   installer_sha=$(ldnmp_fetch_latest_php_extension_installer "$dir") || {
     echo '最新 PHP 扩展安装器获取或校验失败，未切换容器。' >&2
     return 1
   }
-  key=$(printf '%s\n' "$base" "$base_id" "$ioncube" "$installer_sha" 'ldnmp-php-v3' | sha256sum) || return 1
+  key=$(printf '%s\n' "$base" "$base_id" "$ioncube" "$installer_sha" "$redis_version" 'ldnmp-php-v4' | sha256sum) || return 1
   tag="kejilion-ldnmp/$service:${key:0:32}"
-  if ! docker image inspect "$tag" >/dev/null 2>&1; then
-    printf '正在预编译 %s 扩展，旧容器继续运行。\n' "$service" >&2
-    docker build --pull=false --progress=plain --build-arg "PHP_BASE=$base" --build-arg "IONCUBE=$ioncube" \
+  printf '正在预编译 %s 扩展并刷新编译依赖，旧容器继续运行。\n' "$service" >&2
+  docker build --no-cache --pull=false --progress=plain --build-arg "PHP_BASE=$base" --build-arg "IONCUBE=$ioncube" \
+      --build-arg "REDIS_EXTENSION_VERSION=$redis_version" \
       -t "$tag" -f - "$dir" >&2 <<'LDNMP_PHP_BUILD' || return 1
-ARG PHP_BASE=php:8.3-fpm-alpine
+ARG PHP_BASE
 FROM ${PHP_BASE}
 ARG PHP_BASE
 ARG IONCUBE
+ARG REDIS_EXTENSION_VERSION
 LABEL org.kejilion.ldnmp.php-base=${PHP_BASE}
 COPY --chmod=0755 install-php-extensions /usr/local/bin/install-php-extensions
 RUN set -eu; \
-    install-php-extensions imagick mysqli pdo_mysql gd intl zip exif bcmath opcache redis; \
+    install-php-extensions imagick mysqli pdo_mysql gd intl zip exif bcmath opcache "redis-${REDIS_EXTENSION_VERSION}"; \
     if [ "$IONCUBE" = y ]; then install-php-extensions ioncube_loader; \
       for f in "$PHP_INI_DIR"/conf.d/*ioncube*.ini; do \
         [ "$f" = "$PHP_INI_DIR/conf.d/00-ioncube.ini" ] || mv "$f" "$PHP_INI_DIR/conf.d/00-ioncube.ini"; \
@@ -2008,7 +2237,6 @@ RUN set -eu; \
     printf '%s\n' 'upload_max_filesize=50M' 'post_max_size=50M' 'memory_limit=256M' \
       'max_execution_time=1200' 'max_input_time=600' 'max_input_vars=3000' > "$PHP_INI_DIR/conf.d/zz-kejilion.ini"
 LDNMP_PHP_BUILD
-  fi
   [ "$(docker image inspect "$base" --format '{{.Id}}')" = "$base_id" ] || return 1
   docker run --rm --pull never --network none --entrypoint sh "$tag" -ec '
     php-fpm -t
@@ -2026,6 +2254,10 @@ LDNMP_PHP_BUILD
 }
 
 ldnmp_php_update_modules() {
+  docker exec "$1" test -x /usr/local/bin/install-php-extensions || {
+    printf '%s 缺少可执行的 PHP 扩展安装器。\n' "$1" >&2
+    return 1
+  }
   docker exec "$1" php -r 'foreach (["imagick","mysqli","pdo_mysql","gd","intl","zip","exif","bcmath","Zend OPcache","redis"] as $m) { if (!extension_loaded($m)) { fwrite(STDERR,"Missing extension: $m\n"); exit(1); } } exit(extension_loaded("ionCube Loader") === ($argv[1] === "y") ? 0 : 1);' "$2"
 }
 
@@ -2065,7 +2297,10 @@ with tarfile.open(sys.argv[1]) as stock, tarfile.open(sys.argv[2]) as built, tar
     original = {m.name: m for m in stock}
     for member in built:
         name = member.name
-        if not name.startswith(('lib/', 'usr/lib/', 'usr/local/lib/php/extensions/', 'usr/local/etc/php/conf.d/')):
+        if name == 'usr/local/bin/install-php-extensions':
+            if not member.isfile() or not member.mode & 0o111:
+                raise SystemExit('Invalid PHP extension installer in built image')
+        elif not name.startswith(('lib/', 'usr/lib/', 'usr/local/lib/php/extensions/', 'usr/local/etc/php/conf.d/')):
             continue
         if not (member.isfile() or member.issym() or member.islnk()):
             continue
@@ -2093,6 +2328,27 @@ with tarfile.open(sys.argv[1]) as stock, tarfile.open(sys.argv[2]) as built, tar
 LDNMP_PHP_RUNTIME
   docker cp -a - "$stock:/" < "$work/$service.runtime.tar" && docker start "$stock" >/dev/null || return 1
   ldnmp_php_update_modules "$stock" "$ioncube" && docker exec "$stock" php-fpm -t || return 1
+  if [ -n "$old" ]; then
+    local old_base extra
+    old_base=$(docker inspect -f '{{.Image}}' "$old") || return 1
+    docker run --rm --pull never --network none --entrypoint php "$old_base" -m > "$work/$service.base-modules" &&
+      docker exec "$old" php -m > "$work/$service.previous-modules" &&
+      docker exec "$stock" php -m > "$work/$service.next-modules" || return 1
+    extra=$(python3 - "$work/$service.base-modules" "$work/$service.previous-modules" "$work/$service.next-modules" <<'LDNMP_EXTRA_MODULES'
+from pathlib import Path
+import sys
+def modules(path):
+    return {line.strip().lower() for line in Path(path).read_text().splitlines()
+            if line.strip() and not line.startswith('[')}
+base, previous, candidate = map(modules, sys.argv[1:])
+print(', '.join(sorted(previous - base - candidate - {'ioncube loader'})))
+LDNMP_EXTRA_MODULES
+    ) || return 1
+    if [ -n "$extra" ]; then
+      printf '%s 有自定义 PHP 扩展未包含在新成品中：%s；未切换容器。\n' "$service" "$extra" >&2
+      return 1
+    fi
+  fi
   for i in 1 2 3 4 5; do
     if docker exec "$stock" php -r 'exit(@stream_socket_client($argv[1],$n,$e,1)?0:1);' \
       "$([ "$network_mode" = host ] && printf 'unix:///run/%s/php-fpm.sock' "$service" || printf 'tcp://127.0.0.1:9000')"; then
@@ -2473,7 +2729,7 @@ ldnmp_update_prepared() (
   local live=/home/web/docker-compose.yml work candidate model service base tag old_version new_version services changes service_ioncube nginx_mode preflight_php_tag
   local -a targets=() php_targets=() dc=(docker compose --project-directory /home/web -f "$live")
   local -A prepared_ids=() old_ids=() prepared_tags=() running_images=() php_snapshots=()
-  local active_service= active_rollback= active_ready=n
+  local active_service= active_rollback= active_ready=n redis_extension_version=
   [ "$EUID" -eq 0 ] && [ -s "$live" ] && [ ! -L "$live" ] && [ ! -L /home/web ] || return 1
   case "$mysql_version" in ''|latest) ;; *[!0-9.]*|.*|*.) echo 'MySQL 版本格式错误。'; return 1;; esac
   case "$php_version" in '') ;; *[!0-9.]*|.*|*.) echo 'PHP 版本格式错误。'; return 1;; esac
@@ -2535,9 +2791,8 @@ ldnmp_update_prepared() (
     [[ " ${php_targets[*]} " == *' php74 '* ]] || return 1
     ldnmp_compose_set_image php74 "php:$php74_version-fpm-alpine" "$candidate" || return 1
   fi
-  if [ "$choice" = nginx ] && grep -Eq '^[[:blank:]]*image:[[:blank:]]+kejilion-rollback/nginx:' "$candidate"; then
-    ldnmp_compose_set_image nginx nginx:alpine "$candidate" || return 1
-  fi
+  case "$choice" in nginx|all) ldnmp_compose_set_image nginx nginx:alpine "$candidate" || return 1 ;; esac
+  case "$choice" in redis|all) ldnmp_compose_set_image redis redis:alpine "$candidate" || return 1 ;; esac
   "${trial[@]}" config --format json > "$model" || return 1
   nginx_mode=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"]["nginx"].get("network_mode") or "")' "$model") || return 1
   for service in "${targets[@]}"; do
@@ -2558,7 +2813,7 @@ if name in ('mysql','redis') and (s.get('command') or s.get('entrypoint') or
     sys.exit(f'{name} 有自定义启动参数或挂载；需要单独预检，未切换。')
 if name in ('php','php74'):
     runtime = ('/lib', '/usr/lib', '/usr/local/lib/php/extensions', '/usr/local/etc/php/conf.d')
-    runtime += ('/usr/local/etc/php/php.ini', '/usr/local/etc/php-fpm.d/www.conf')
+    runtime += ('/usr/local/etc/php/php.ini', '/usr/local/etc/php-fpm.d/www.conf', '/usr/local/bin/install-php-extensions')
     destinations = [v['target'] for v in s.get('volumes',[])] + [v.split(':',1)[0] for v in (s.get('tmpfs') or [])]
     if s.get('command') or s.get('entrypoint') or s.get('read_only') or any(
         t.rstrip('/') == r or t.startswith(r+'/') or r.startswith(t.rstrip('/')+'/')
@@ -2617,11 +2872,11 @@ LDNMP_MYSQL_CHECK
       php|php74)
         service_ioncube="$ioncube"
         [ "$service" != php74 ] || service_ioncube="$php74_ioncube"
-        if ! ldnmp_update_can_skip_recreate "$service" "${prepared_ids[$service]}" "${old_ids[$service]}" "$candidate" "${live%/*}" ||
-           ! ldnmp_php_update_modules "$service" "$service_ioncube"; then
-          preflight_php_tag=$(ldnmp_stage_php_image "$service" "$tag" "$service_ioncube" "$work" "${prepared_ids[$service]}") || return 1
-          ldnmp_stage_php_runtime "$service" "${prepared_ids[$service]}" "$preflight_php_tag" "$service_ioncube" "$work" "${live%/*}" "$nginx_mode" "${old_ids[$service]}" || return 1
-        fi ;;
+        if [ -z "$redis_extension_version" ]; then
+          redis_extension_version=$(ldnmp_latest_redis_extension_version) || { echo '无法获取 Redis 扩展最新正式版，未切换容器。' >&2; return 1; }
+        fi
+        preflight_php_tag=$(ldnmp_stage_php_image "$service" "$tag" "$service_ioncube" "$work" "${prepared_ids[$service]}" "$redis_extension_version") || return 1
+        ldnmp_stage_php_runtime "$service" "${prepared_ids[$service]}" "$preflight_php_tag" "$service_ioncube" "$work" "${live%/*}" "$nginx_mode" "${old_ids[$service]}" || return 1 ;;
     esac
     prepared_tags[$service]="$tag"
   done
@@ -2640,7 +2895,7 @@ LDNMP_MYSQL_CHECK
     echo '预检通过；未切换任何生产容器。'
     return 0
   fi
-  echo '预检通过，只切换有变化的组件。切换阶段不下载、不编译，PHP 使用已验证的扩展成品。'
+  echo '预检通过：目标 PHP 使用新编译并验证的扩展，其他组件未变化则跳过。切换阶段不下载、不编译。'
   # Apply independently so a failed service does not rewrite the remaining service definitions.
   for service in "${targets[@]}"; do
     if ! cmp -s -- "$live" "$work/original"; then
@@ -2733,10 +2988,10 @@ if s.get('container_name')!='phpmyadmin' or s.get('build') or s.get('entrypoint'
 print(m['name'], s['image'])
 LDNMP_PMA_MODEL
   ) || return 1
-  case "$image" in
-    kejilion-rollback/phpmyadmin:*)
-      echo 'phpMyAdmin 目前使用回滚镜像，请先核对并恢复原镜像标签再更新。' >&2; return 1 ;;
-  esac
+  if [ "$image" != phpmyadmin:latest ]; then
+    image=phpmyadmin:latest
+    ldnmp_compose_set_image phpmyadmin "$image" "$config" || return 1
+  fi
   if [ -n "$old" ]; then
     [ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}/{{index .Config.Labels "com.docker.compose.service"}}' "$old")" = "$project/phpmyadmin" ] || return 1
     old_image=$(docker inspect -f '{{.Image}}' "$old") || return 1
@@ -2762,7 +3017,11 @@ LDNMP_PMA_MODEL
     if [ -n "$old" ]; then ldnmp_update_restore_service phpmyadmin "$old_image" "$live" "$work" "$old" || echo 'phpMyAdmin 恢复未确认，请检查容器。' >&2; fi
     return 1
   fi
-  if [ ! -e "$work/original" ]; then ln -T -- "$config" "$live" || return 1; fi
+  if [ -e "$work/original" ]; then
+    cmp -s -- "$live" "$work/original" && mv -fT -- "$config" "$live" || return 1
+  else
+    ln -T -- "$config" "$live" || return 1
+  fi
   cd "$root" || return 1
   dbuse=$(grep -oP 'MYSQL_USER:\s*\K.*' "$root/docker-compose.yml" | tr -d '[:space:]')
   dbusepasswd=$(grep -oP 'MYSQL_PASSWORD:\s*\K.*' "$root/docker-compose.yml" | tr -d '[:space:]')
@@ -5942,16 +6201,9 @@ linux_ldnmp() {
 	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
 	  add_db || { echo '创建或授权站点数据库失败，未继续建站。' >&2; break_end; continue; }
 
-	  wget -O /home/web/conf.d/$yuming.conf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/discuz.com.conf
-
-	  sed -i "s/yuming.com/$yuming/g" /home/web/conf.d/$yuming.conf
-
-	  cd /home/web/html
-	  mkdir $yuming
-	  cd $yuming
-	  wget -O latest.zip ${gh_proxy}https://github.com/zaixiangjian/Website_source_code/raw/main/Discuz_X3.5_SC_UTF8_20240520.zip
-	  unzip latest.zip
-	  rm latest.zip
+	  ldnmp_install_latest_site_package discuz "/home/web/html/$yuming" || { echo 'Discuz 最新正式版安装包准备失败，未上线。' >&2; break_end; continue; }
+	  wget -O "/home/web/conf.d/$yuming.conf" "${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/discuz.com.conf" &&
+	    sed -i "s/yuming.com/$yuming/g" "/home/web/conf.d/$yuming.conf" || { break_end; continue; }
 
 	  ldnmp_activate_php_site "$yuming" || { echo '新站点未上线。' >&2; break_end; continue; }
 
@@ -5976,16 +6228,9 @@ linux_ldnmp() {
 	  install_ssltls || { echo '证书签发或部署未完成，未继续建站。' >&2; break; }
 	  add_db || { echo '创建或授权站点数据库失败，未继续建站。' >&2; break_end; continue; }
 
-	  wget -O /home/web/conf.d/$yuming.conf ${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/kdy.com.conf
-	  sed -i "s/yuming.com/$yuming/g" /home/web/conf.d/$yuming.conf
-
-	  cd /home/web/html
-	  mkdir $yuming
-	  cd $yuming
-	  wget -O latest.zip ${gh_proxy}https://github.com/kalcaddle/kodbox/archive/refs/tags/1.50.02.zip
-	  unzip -o latest.zip
-	  rm latest.zip
-	  mv /home/web/html/$yuming/kodbox* /home/web/html/$yuming/kodbox
+	  ldnmp_install_latest_site_package kodbox "/home/web/html/$yuming" || { echo '可道云最新正式版安装包准备失败，未上线。' >&2; break_end; continue; }
+	  wget -O "/home/web/conf.d/$yuming.conf" "${gh_proxy}https://raw.githubusercontent.com/zaixiangjian/nginx/main/kdy.com.conf" &&
+	    sed -i "s/yuming.com/$yuming/g" "/home/web/conf.d/$yuming.conf" || { break_end; continue; }
 	  ldnmp_activate_php_site "$yuming" || { echo '新站点未上线。' >&2; break_end; continue; }
 
 	  ldnmp_web_on
@@ -6110,8 +6355,7 @@ linux_ldnmp() {
 	  sed -i "s#root /var/www/html/$yuming/#root $index_lujing#g" /home/web/conf.d/$yuming.conf
 	  sed -i "s#/home/web/#/var/www/#g" /home/web/conf.d/$yuming.conf
 
-	  docker exec nginx chmod -R 777 /var/www/html
-	  docker restart nginx
+	  docker exec nginx nginx -t && docker exec nginx nginx -s reload || { echo '静态站点未上线。' >&2; break_end; continue; }
 
 	  nginx_web_on
 
@@ -6184,8 +6428,19 @@ linux_ldnmp() {
 	  read -e -p "$(echo -e "输入需要安装的扩展名称，如 ${gl_huang}SourceGuardian imap ftp${gl_bai} 等等。直接回车将跳过安装 ： ")" php_extensions || break
 	  if [ -n "$php_extensions" ]; then
 		  local -a extensions=()
+		  local ext_index requested_redis_version= extension_lookup_failed=n
 		  read -r -a extensions <<< "$php_extensions"
 		  if ((${#extensions[@]})); then
+		    for ext_index in "${!extensions[@]}"; do
+		      if [ "${extensions[ext_index],,}" = redis ]; then
+		        if [ -z "$requested_redis_version" ]; then
+		          requested_redis_version=$(ldnmp_latest_redis_extension_version) || { extension_lookup_failed=y; break; }
+		        fi
+		        extensions[ext_index]="redis-$requested_redis_version"
+		      fi
+		    done
+		    [ "$extension_lookup_failed" != y ] || { echo '无法获取 Redis 扩展最新正式版，未继续。' >&2; break_end; continue; }
+		    ldnmp_install_container_php_extension_installer "$PHP_Version" || { echo 'PHP 扩展安装器获取或校验失败，未继续。' >&2; break_end; continue; }
 		    docker exec "$PHP_Version" install-php-extensions "${extensions[@]}" || { echo 'PHP 扩展安装失败，未上线。' >&2; break_end; continue; }
 		  fi
 	  fi
@@ -6618,25 +6873,16 @@ linux_ldnmp() {
 		  fi
 		  echo "还原全站数据会使用备份中的 MySQL 数据目录，建议选择与备份创建时相同的 MySQL 主版本。"
 		  ldnmp_select_versions || { echo "已取消环境版本选择。"; break; }
-		  ldnmp_prepare_restore_php74_image || { echo '第二套 PHP 未准备完成，未停止原环境。'; break; }
+		  ldnmp_select_php74_version || { echo '已取消第二套 PHP 版本选择，未停止原环境。'; break; }
 		  if ! ldnmp_restore_php74_ioncube=$(ldnmp_select_ioncube php74 >&2 && printf '%s' "$ldnmp_selected_ioncube"); then
 		    echo '已取消第二套 PHP 的 ionCube 选择，未停止原环境。'; break
 		  fi
 		  install_dependency && command -v tar >/dev/null && install_docker || { echo '还原依赖准备失败，未停止原环境。'; break; }
-		  if [ -d /home/web ]; then
-			  if [ -e /home/web/docker-compose.yml ]; then
-				  (cd /home/web && docker compose down) || { echo '停止原环境失败，未清理目录。'; break; }
-			  fi
-			  # 保留续签脚本原文件，不生成备份副本。
-			  find /home/web -mindepth 1 -maxdepth 1 ! -name auto_cert_renewal.sh ! -name .auto_cert_renewal.tmp -exec rm -rf -- {} + || { echo "清理网站目录失败。"; break; }
-		  fi
-		  echo -e "${gl_huang}正在解压 $filename ...${gl_bai}"
-		  cd /home/ && tar --exclude='web/auto_cert_renewal.sh' --exclude='web/.auto_cert_renewal.*' -xzf "$filename" || { echo "还原失败，请检查上方错误。"; break; }
-
-		  check_port || break
-		  install_certbot
-		  ldnmp_apply_versions "$ldnmp_selected_mysql_version" "$ldnmp_selected_php_version" /home/web/docker-compose.yml "$ldnmp_selected_php74_version" || { echo 'LDNMP 版本设置失败。'; break; }
-		  install_ldnmp || { echo "环境配置失败，请检查上方错误。"; break; }
+		  local restore_redis_extension_version
+		  restore_redis_extension_version=$(ldnmp_latest_redis_extension_version) || { echo '无法获取 Redis 扩展最新正式版，未停止原环境。'; break; }
+		  ldnmp_pull_stack_images "$ldnmp_selected_mysql_version" "$ldnmp_selected_php_version" "$ldnmp_selected_php74_version" || { echo '还原所需镜像拉取失败，未停止原环境。'; break; }
+		  echo '正在验证并解包到临时目录，原环境继续运行……'
+		  ldnmp_full_restore "$filename" "$restore_redis_extension_version" || { echo '完整还原失败，请检查上方诊断。' >&2; break; }
 
 	  ;;
 
