@@ -1824,7 +1824,7 @@ ldnmp_auto_upgrade_manage() (
   fi
   [[ "$action" = install || "$action" = update ]] && [[ "$hour" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || return 1
   if [ "$action" = install ] && { [ -e "$service" ] || [ -e "$timer" ]; }; then echo '任务已安装，请使用 2. 更新。'; return 1; fi
-  if [ "$action" = update ] && [ ! -f "$timer" ]; then echo '任务尚未安装，请使用 1. 安装。'; return 1; fi
+  if [ "$action" = update ] && [ ! -f "$timer" ] && [ ! -f "$service" ]; then echo '任务尚未安装，请使用 1. 安装。'; return 1; fi
   [ -f /home/web/docker-compose.yml ] && [ ! -L /home/web/docker-compose.yml ] || { echo '未安装 LDNMP，不下载脚本。'; return 1; }
   for f in /home/web/.kejilion-install-{socket,expand,nginx}; do [ ! -e "$f" ] && [ ! -L "$f" ] || { echo '安装尚未完成，不启用任务。'; return 1; }; done
   scope=$(ldnmp_auto_upgrade_scope) || return 1
@@ -1835,7 +1835,7 @@ ldnmp_auto_upgrade_manage() (
     bash -n "$stage/runner" && grep -Fxq '# LDNMP_SCHEDULE_API=1' "$stage/runner" || {
       echo '远程执行脚本缺失、不兼容或校验失败，未变更原任务。' >&2; return 1;
     }
-  printf '%s\n' "$marker" '[Unit]' 'Description=Managed LDNMP update' 'ConditionPathIsRegular=/home/web/LDNMP-ScheduledUpgrade.sh' \
+  printf '%s\n' "$marker" '[Unit]' 'Description=Managed LDNMP update' 'ConditionPathExists=/home/web/LDNMP-ScheduledUpgrade.sh' \
     '[Service]' 'Type=oneshot' "Environment=LDNMP_SCHEDULE=$hour" 'ExecStart=/bin/bash /home/web/LDNMP-ScheduledUpgrade.sh --apply' > "$stage/$name.service" || return 1
   printf '%s\n' "$marker" '[Unit]' 'Description=Daily LDNMP update in Beijing time' '[Timer]' \
     "OnCalendar=*-*-* $hour:00 Asia/Shanghai" 'Persistent=false' 'AccuracySec=1s' '[Install]' 'WantedBy=timers.target' > "$stage/$name.timer" || return 1
@@ -1901,9 +1901,15 @@ for n in sorted(services):
 print(scope)'
 }
 
+ldnmp_auto_upgrade_is_ready() {
+  local runner=/home/web/LDNMP-ScheduledUpgrade.sh
+  [ -f "$runner" ] && [ ! -L "$runner" ] && [ -x "$runner" ] &&
+    command systemctl is-enabled --quiet kejilion-ldnmp-upgrade.timer 2>/dev/null &&
+    command systemctl is-active --quiet kejilion-ldnmp-upgrade.timer 2>/dev/null
+}
+
 ldnmp_auto_upgrade_status_label() {
-  if command systemctl is-enabled --quiet kejilion-ldnmp-upgrade.timer 2>/dev/null &&
-     command systemctl is-active --quiet kejilion-ldnmp-upgrade.timer 2>/dev/null; then
+  if ldnmp_auto_upgrade_is_ready; then
     printf '（%b已有定时更新%b）' "${gl_lv:-}" "${gl_bai:-}"
   else
     printf '（%b暂无定时更新%b）' "${gl_hong:-}" "${gl_bai:-}"
@@ -1916,8 +1922,10 @@ ldnmp_auto_upgrade_menu() {
     current=$(grep -oE '^Environment=LDNMP_SCHEDULE=[0-9]{2}:[0-9]{2}$' /etc/systemd/system/kejilion-ldnmp-upgrade.service 2>/dev/null) || current=
     current=${current##*=}
     state=未安装
-    if [ -n "$current" ]; then
-      if command systemctl is-active --quiet kejilion-ldnmp-upgrade.timer; then state=已启用; else state=已安装但未运行; fi
+    if ldnmp_auto_upgrade_is_ready; then
+      state=已启用
+    elif [ -e /etc/systemd/system/kejilion-ldnmp-upgrade.timer ] || [ -e /etc/systemd/system/kejilion-ldnmp-upgrade.service ]; then
+      state='定时任务未就绪，可选 2 修复或 3 卸载'
     fi
     printf '\n自动检测更新：%s\n执行时间（北京时间）：%s\n' "$state" "${current:-未设置}"
     printf '%s\n' '1. 安装' '2. 更新脚本或时间' '3. 卸载' '0. 返回'
