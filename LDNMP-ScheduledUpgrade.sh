@@ -569,7 +569,11 @@ LDNMP_NGINX_CHECK
 
 ldnmp_update_restore_service() {
   local service="$1" previous_image="$2" live="$3" work="$4" previous_container="$5" current previous_ref rollback_ref suffix
-  case "$service" in nginx|php|php74|phpmyadmin) ;; *) return 1 ;; esac
+  case "$service" in nginx|php|php74|phpmyadmin|redis) ;; *) return 1 ;; esac
+  if [ "$service" = redis ] && [ "${redis_same_version:-n}" != y ]; then
+    echo 'Redis 版本已变化，不用旧镜像直接打开可能已改写的持久化文件，请人工恢复。' >&2
+    return 1
+  fi
   cmp -s -- "$live" "$work/original" || return 1
   previous_ref=$(set -o pipefail; docker compose --project-directory "${live%/*}" -f "$work/before-service.yml" config --format json |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["services"][sys.argv[1]]["image"])' "$service") || return 1
@@ -810,7 +814,7 @@ ldnmp_update_prepared() (
   local active_service= active_rollback= active_ready=n redis_extension_version=
   local mysql_update_kind= mysql_source= mysql_backup= mysql_probe= mysql_password= mysql_restart_old=n mysql_rollback_armed=n
   local -a updated=() skipped=()
-  local attempted_service=
+  local attempted_service= redis_same_version=n redis_old_version redis_new_version
   [ "$EUID" -eq 0 ] && [ -s "$live" ] && [ ! -L "$live" ] && [ ! -L /home/web ] || return 1
   if [[ "$mysql_version" != '' && "$mysql_version" != latest && ! "$mysql_version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
     echo 'MySQL 版本格式错误。'; return 1
@@ -880,7 +884,7 @@ ldnmp_update_prepared() (
     local status="$1"
     trap '' INT TERM
     case "$active_service" in
-      nginx|php|php74)
+      nginx|php|php74|redis)
         if [ "$active_ready" = y ] && cmp -s -- "$live" "$work/switch.yml"; then
           echo "$active_service 已通过运行检查，未继续更新其他服务。" >&2
         elif ldnmp_update_restore_service "$active_service" "$active_rollback" "$live" "$work" "${old_ids[$active_service]}"; then
@@ -889,7 +893,7 @@ ldnmp_update_prepared() (
           unset 'php_snapshots[$active_service]'
           echo "$active_service 中断后恢复未确认，保留恢复镜像 $active_rollback。" >&2
         fi ;;
-      mysql|redis) echo "$active_service 切换中断，未尝试自动降级；请检查容器和数据。" >&2 ;;
+      mysql) echo "$active_service 切换中断，未尝试自动降级；请检查容器和数据。" >&2 ;;
     esac
     exit "$status"
   }
@@ -974,6 +978,16 @@ LDNMP_NETWORK_CHECK
         printf 'MySQL 更新预检（%s）：%s → %s；目标标签 %s。\n' "$([ "$mysql_update_kind" = cross ] && printf 跨版本 || printf 同版本线)" "$old_version" "$new_version" "$tag"
         docker run --rm --pull never --network none --entrypoint mysqld "${prepared_ids[$service]}" --validate-config || return 1 ;;
       redis)
+        redis_old_version=$(docker exec redis redis-server --version) || return 1
+        redis_new_version=$(docker run --rm --network none --pull never --entrypoint redis-server "${prepared_ids[$service]}" --version) || return 1
+        if [[ "$redis_old_version" =~ v=([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+          redis_old_version=${BASH_REMATCH[1]}
+          if [[ "$redis_new_version" =~ v=([0-9]+\.[0-9]+\.[0-9]+) ]] && [ "${BASH_REMATCH[1]}" = "$redis_old_version" ]; then redis_same_version=y; fi
+        fi
+        if [ "$redis_same_version" != y ]; then
+          echo 'Redis 版本变化或无法确认版本；自动任务没有跨版本数据回滚，未切换，请手动更新。' >&2
+          return 1
+        fi
         docker run --rm --pull never --network none --entrypoint sh "$tag" -ec '
           redis-server --port 0 --unixsocket /tmp/kejilion-redis.sock --save "" --appendonly no --daemonize yes
           for i in 1 2 3 4 5; do
@@ -1165,7 +1179,7 @@ LDNMP_NETWORK_CHECK
       { [[ "$service" != nginx && "$service" != php && "$service" != php74 ]] || [ -z "$AUTO_PROBE_URL" ] ||
         curl --noproxy '*' -fsS --max-time 8 -o /dev/null -- "$AUTO_PROBE_URL"; }; }; then
       case "$service" in
-        nginx|php|php74)
+        nginx|php|php74|redis)
           trap '' INT TERM
           if ldnmp_update_restore_service "$service" "$rollback_image" "$live" "$work" "${old_ids[$service]}"; then
             if [ "$(docker inspect --type container --format '{{.Image}}' "$service")" = "$rollback_image" ]; then
@@ -1289,6 +1303,21 @@ def choose(service):
     expected={model['networks'][k]['name'] for k in (s.get('networks') or {})} if s.get('network_mode')!='host' else {'host'}
     if set(c['NetworkSettings']['Networks'])!=expected: raise ValueError(f'{service}: 容器网络已偏离配置')
     ref=s.get('image','').removeprefix('docker.io/library/'); loader='n'; repo='php' if service.startswith('php') else service
+    if ref.startswith('kejilion-rollback/'):
+        prefix=f'kejilion-rollback/{service}:'
+        if not ref.startswith(prefix): raise ValueError(f'{service}: 回滚标签属于其他组件')
+        suffix=ref.removeprefix(prefix)
+        identity=obj('docker','image','inspect',ref)[0]['Id']
+        if identity!=c['Image'] or not suffix.endswith(identity.removeprefix('sha256:')):
+            raise ValueError(f'{service}: 回滚镜像与运行容器不一致')
+        if repo=='php':
+            m=re.fullmatch(r'(\d+\.\d+-fpm-alpine)-[a-f0-9]{64}',suffix)
+            if not m: raise ValueError(f'{service}: 无法识别回滚 PHP 的版本线')
+            ref=f'php:{m[1]}'
+        elif repo=='mysql':
+            ver=version(run('docker','exec',service,'mysqld','--version').decode())
+            ref=f'mysql:{ver[0]}.{ver[1]}'
+        else: ref=f'{repo}:alpine'
     if not ref.startswith(repo+':'): raise ValueError(f'{service}: 非官方受管镜像 {ref}')
     tag=ref.split(':',1)[1]
     current=None
@@ -1310,11 +1339,13 @@ def choose(service):
         candidate=version(value)
         if current[:2]!=line or candidate[:2]!=line or candidate<current: raise ValueError(f'{service}: 拒绝跨线、降级或版本不明的自动更新')
         if repo=='php' and candidate==current: return None,'无补丁'
+        if repo=='mysql' and candidate==current: return None,'无补丁（同版本镜像变更不自动停库）'
     if c['Image']==config: return None,'无补丁'
     if current is None:
         try:
             old=version(run('docker','exec',service,'sh','-ec','nginx -v 2>&1' if repo=='nginx' else 'redis-server --version').decode()); new=version(env['NGINX_VERSION' if repo=='nginx' else 'REDIS_VERSION'])
         except (ValueError,KeyError,subprocess.SubprocessError): old=new=None
+        if repo=='redis' and (old is None or old!=new): return None,'版本变化或未知，留给手动更新（不自动降级持久化数据）'
     else: old,new=current,candidate
     transition=(f'{dotted(old)} → {dotted(new)}' if old and new and old!=new else (f'{dotted(new)}（镜像变更）' if new else '镜像变更'))
     if repo=='php': transition+='；ionCube '+('已启用，保留' if loader=='y' else '未安装，保持不安装')
