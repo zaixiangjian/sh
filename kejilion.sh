@@ -1916,6 +1916,26 @@ ldnmp_auto_upgrade_status_label() {
   fi
 }
 
+ldnmp_auto_upgrade_read_time() {
+  local saved="$1" hour minute
+  [[ "$saved" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || saved=23:30
+  while true; do
+    printf '北京时间小时（0–23，回车使用 %s）：' "${saved%:*}" >&2
+    IFS= read -r hour || return 1
+    hour=${hour:-${saved%:*}}
+    [[ "$hour" =~ ^([01]?[0-9]|2[0-3])$ ]] && break
+    echo '小时输入无效，请输入 0–23。' >&2
+  done
+  while true; do
+    printf '北京时间分钟（0–59，回车使用 %s）：' "${saved#*:}" >&2
+    IFS= read -r minute || return 1
+    minute=${minute:-${saved#*:}}
+    [[ "$minute" =~ ^[0-5]?[0-9]$ ]] && break
+    echo '分钟输入无效，请输入 0–59。' >&2
+  done
+  printf '%02d:%02d\n' "$((10#$hour))" "$((10#$minute))"
+}
+
 ldnmp_auto_upgrade_menu() {
   local action clock current state
   while true; do
@@ -1932,9 +1952,9 @@ ldnmp_auto_upgrade_menu() {
     read -r -p '请选择：' action || return 0
     case "$action" in
       1|2)
-        read -r -p "北京时间 HH:MM（回车使用 ${current:-23:30}）：" clock || return 0
+        clock=$(ldnmp_auto_upgrade_read_time "$current") || return 0
         if [ "$action" = 1 ]; then action=install; else action=update; fi
-        ldnmp_auto_upgrade_manage "$action" "${clock:-${current:-23:30}}" || echo '操作未完成，请检查上方提示。' ;;
+        ldnmp_auto_upgrade_manage "$action" "$clock" || echo '操作未完成，请检查上方提示。' ;;
       3) ldnmp_auto_upgrade_manage remove || echo '卸载未完成，请检查上方提示。' ;;
       0) return 0 ;;
       *) echo '无效的选择。' ;;
