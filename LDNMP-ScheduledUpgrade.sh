@@ -1395,8 +1395,4 @@ elif [[ ${1:-} = --apply || ${1:-} = --apply-anytime ]] && [ -f /home/web/docker
 else
   main "$@"
 fi
- then
-  ldnmp_auto_run_logged "$@"
-else
-  main "$@"
-fi
+
