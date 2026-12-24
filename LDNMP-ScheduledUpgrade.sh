@@ -9,12 +9,38 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin:/usr/local/sbin
 
 ldnmp_auto_log_writer() {
   python3 -c '
-import os, pathlib, stat, sys
+import os, pathlib, stat, sys, tempfile
 base = pathlib.Path(sys.argv[1]); cap = int(sys.argv[2]); current = base / "upgrade.log"
 guide = ("==================================\n快速查找脚本运行情况\n"
-         "本轮结果：无变化\n本轮结果：更新成功\n本轮结果：更新失败\n"
+         "本轮结果：更新成功\n本轮结果：更新失败\n"
          "==================================\n").encode() if len(sys.argv) > 3 else b""
 flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+def normalize():
+    for i, name in enumerate(("upgrade.log", "upgrade.log.1", "upgrade.log.2")):
+        path = base / name
+        try:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+                info = os.fstat(f.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+                    raise OSError("unsafe log file")
+                if i == 2:
+                    path.unlink(); continue
+                if f.read(len(guide)) == guide and info.st_size <= cap:
+                    continue
+                remaining = cap - len(guide)
+                f.seek(max(0, info.st_size - remaining))
+                data = f.read(remaining)
+        except FileNotFoundError:
+            continue
+        if data.startswith(b"==================================\n"):
+            data = data.split(b"==================================\n", 2)[-1]
+        with tempfile.NamedTemporaryFile(dir=base, prefix=".upgrade-log-", delete=False) as tmp:
+            try:
+                tmp.write(guide + data)
+                tmp.close()
+                os.replace(tmp.name, path)
+            finally:
+                if os.path.exists(tmp.name): os.unlink(tmp.name)
 def open_log():
     fd = os.open(current, flags, 0o600)
     info = os.fstat(fd)
@@ -26,6 +52,7 @@ def open_log():
         file.write(guide)
     return file, info.st_size or len(guide)
 def emit(stream):
+    if guide: normalize()
     file, size = open_log()
     try:
         while chunk := stream.read1(65536):
@@ -33,9 +60,7 @@ def emit(stream):
             while pending:
                 if size >= cap:
                     file.close()
-                    for src, dst in (("upgrade.log.1", "upgrade.log.2"), ("upgrade.log", "upgrade.log.1")):
-                        try: os.replace(base / src, base / dst)
-                        except FileNotFoundError: pass
+                    os.replace(current, base / "upgrade.log.1")
                     file, size = open_log()
                 count = file.write(pending[:cap - size]); size += count; pending = pending[count:]
     finally:
@@ -52,8 +77,9 @@ except (OSError, ValueError) as exc:
 }
 
 ldnmp_auto_run_logged() (
-  local logdir=/home/web/log/LDNMP-ScheduledUpgrade dir rc AUTO_STATUS source=手动执行
+  local logdir=/home/web/log/LDNMP-ScheduledUpgrade dir rc AUTO_STATUS source=手动执行 spool started
   local -a status
+  local spool_fd
   [ "$EUID" -eq 0 ] || return 1
   for dir in /home/web /home/web/log "$logdir"; do
     [ ! -L "$dir" ] || { echo "日志路径不能是符号链接：$dir" >&2; return 1; }
@@ -66,16 +92,28 @@ ldnmp_auto_run_logged() (
   exec 7>/run/kejilion-ldnmp-auto-log.lock || return 1
   flock -n 7 || { echo '已有自动更新任务运行，跳过。'; return 0; }
   AUTO_STATUS=$(mktemp /run/ldnmp-auto-status.XXXXXXXX) || return 1
+  spool=$(mktemp /run/ldnmp-auto-output.XXXXXXXX) || { rm -f -- "$AUTO_STATUS"; return 1; }
   export AUTO_STATUS
-  trap 'rm -f -- "$AUTO_STATUS"' EXIT
+  trap 'rm -f -- "$AUTO_STATUS" "$spool"' EXIT
+  exec {spool_fd}>"$spool" || return 1
   if [ "$1" = --apply ] && [ -n "${INVOCATION_ID:-}" ]; then source=定时执行; fi
+  started=$(TZ=Asia/Shanghai date '+%F %T %z')
+  main "$@" 2>&1 | tail -c 983040 >&"$spool_fd"
+  status=("${PIPESTATUS[@]}")
+  exec {spool_fd}>&-
+  rc=${status[0]}
+  if [ "${status[1]}" != 0 ]; then echo '本轮日志暂存失败。' >&2; [ "$rc" != 0 ] || rc=1; fi
+  if [ "$rc" = 0 ] && ! grep -Eq $'^(nginx|mysql|php|redis|php74)\t已更新 ' "$AUTO_STATUS"; then
+    cat -- "$spool"
+    return 0
+  fi
   {
-    printf '%s\n%s\n%s（北京时间）\n操作：LDNMP %s\n' '------------------------------------------------' "$source" "$(TZ=Asia/Shanghai date '+%F %T %z')" "$1"
-    main "$@"; rc=$?
+    printf '%s\n%s\n%s（北京时间）\n操作：LDNMP %s\n' '------------------------------------------------' "$source" "$started" "$1"
+    cat -- "$spool"
     ldnmp_auto_print_result "$AUTO_STATUS" "$rc"
     printf '结束时间：%s（北京时间）\n退出码：%s\n%s\n' "$(TZ=Asia/Shanghai date '+%F %T %z')" "$rc" '------------------------------------------------'
     exit "$rc"
-  } 2>&1 | ldnmp_auto_log_writer "$logdir" $((5 * 1024 * 1024)) with-guide
+  } 2>&1 | ldnmp_auto_log_writer "$logdir" $((1024 * 1024)) with-guide
   status=("${PIPESTATUS[@]}")
   [ "${status[0]}" = 0 ] || return "${status[0]}"
   return "${status[1]}"
@@ -386,11 +424,20 @@ LDNMP_PHP_BUILD
 }
 
 ldnmp_php_update_modules() {
+  local modules extension
   docker exec "$1" test -x /usr/local/bin/install-php-extensions || {
     printf '%s 缺少可执行的 PHP 扩展安装器。\n' "$1" >&2
     return 1
   }
-  docker exec "$1" php -r 'foreach (["imagick","mysqli","pdo_mysql","gd","intl","zip","exif","bcmath","Zend OPcache","redis"] as $m) { if (!extension_loaded($m)) { fwrite(STDERR,"Missing extension: $m\n"); exit(1); } } exit(extension_loaded("ionCube Loader") === ($argv[1] === "y") ? 0 : 1);' "$2"
+  docker exec "$1" php -r 'foreach (["imagick","mysqli","pdo_mysql","gd","intl","zip","exif","bcmath","Zend OPcache","redis"] as $m) { if (!extension_loaded($m)) { fwrite(STDERR,"Missing extension: $m\n"); exit(1); } } exit(extension_loaded("ionCube Loader") === ($argv[1] === "y") ? 0 : 1);' "$2" || return 1
+  modules=$(timeout 15 docker exec "$1" php-fpm -m) || return 1
+  for extension in imagick mysqli pdo_mysql gd intl zip exif bcmath 'Zend OPcache' redis; do
+    grep -Fxq -- "$extension" <<< "$modules" || { printf '%s 的 PHP-FPM 未加载扩展：%s\n' "$1" "$extension" >&2; return 1; }
+  done
+  if grep -Fxq 'ionCube Loader' <<< "$modules"; then [ "$2" = y ]; else [ "$2" = n ]; fi || {
+    printf '%s 的 PHP-FPM ionCube 状态不符合原配置。\n' "$1" >&2; return 1;
+  }
+  timeout 15 docker exec "$1" php-fpm -t
 }
 
 ldnmp_stage_php_runtime() (
@@ -459,7 +506,7 @@ with tarfile.open(sys.argv[1]) as stock, tarfile.open(sys.argv[2]) as built, tar
         out.add(file, arcname=name.lstrip('/'), recursive=False)
 LDNMP_PHP_RUNTIME
   docker cp -a - "$stock:/" < "$work/$service.runtime.tar" && docker start "$stock" >/dev/null || return 1
-  ldnmp_php_update_modules "$stock" "$ioncube" && docker exec "$stock" php-fpm -t || return 1
+  ldnmp_php_update_modules "$stock" "$ioncube" || return 1
   if [ -n "$old" ]; then
     local old_base extra
     old_base=$(docker inspect -f '{{.Image}}' "$old") || return 1
@@ -767,7 +814,6 @@ ldnmp_update_prepared() (
   local -A prepared_ids=() old_ids=() prepared_tags=() running_images=() php_snapshots=()
   local active_service= active_rollback= active_ready=n redis_extension_version=
   local mysql_source= mysql_backup= mysql_restart_old=n mysql_rollback_armed=n
-  local -a updated=() skipped=()
   local attempted_service= redis_same_version=n redis_old_version redis_new_version
   [ "$EUID" -eq 0 ] && [ -s "$live" ] && [ ! -L "$live" ] && [ ! -L /home/web ] || return 1
   flock -n 8 || return 1 # lock inherited from main
@@ -792,6 +838,7 @@ ldnmp_update_prepared() (
         echo 'MySQL 切换失败，已恢复原数据库并验证业务表，已删除临时备份。' >&2
       else
         echo "MySQL 回滚未确认，保留备份 $mysql_backup 与工作目录 $work。" >&2
+        [ -z "${AUTO_STOP:-}" ] || : > "$AUTO_STOP"
         keep_work=y
       fi
       status=1
@@ -805,6 +852,7 @@ ldnmp_update_prepared() (
         fi
       else
         echo '未确认原 MySQL 恢复运行，请立即检查。' >&2
+        [ -z "${AUTO_STOP:-}" ] || : > "$AUTO_STOP"
         status=1
       fi
     fi
@@ -816,16 +864,13 @@ ldnmp_update_prepared() (
     if [ "$status" != 0 ] && [ -n "$attempted_service" ]; then
       ldnmp_auto_status "$attempted_service" "更新失败（${phase:-预检}）" || :
     fi
-    if [ "$mode" = switch ]; then
-      printf '本次更新结果：\n已完成：%s\n已跳过：%s\n未完成：%s\n未执行：%s\n' "${updated[*]:-无}" "${skipped[*]:-无}" "${attempted_service:-无}" "$(for item in "${targets[@]}"; do [[ " ${updated[*]} ${skipped[*]} $attempted_service " == *" $item "* ]] || printf '%s ' "$item"; done)" >&2
-    fi
     exit "$status"
   }
   trap 'ldnmp_cleanup_update "$?"' EXIT
   ldnmp_auto_cleanup_builds || return 1
   ldnmp_interrupt_update() {
     local status="$1"
-    trap '' INT TERM
+    trap '' INT TERM HUP
     case "$active_service" in
       nginx|php|php74|redis)
         if [ "$active_ready" = y ] && cmp -s -- "$live" "$work/switch.yml"; then
@@ -865,7 +910,7 @@ ldnmp_update_prepared() (
     }
     ldnmp_compose_set_image "$row" "docker.io/library/${ref%%:*}@$digest" "$candidate" || return 1
   done < "$AUTO_PLAN"
-  ((${#targets[@]})) || return 0
+  ((${#targets[@]} == 1)) || { echo '组件更新计划必须恰好包含一项。' >&2; return 1; }
   if ((${#php_targets[@]})); then
     # A rollback retags the original reference. Do not retag a reference shared
     # by both PHP services, even if only one is a candidate this round.
@@ -974,7 +1019,7 @@ LDNMP_NETWORK_CHECK
     esac
     prepared_tags[$service]="$tag"
   done
-  attempted_service=; phase=整批预检
+  attempted_service=${targets[0]}; phase=切换前复核
   # The staged manifest contains credentials. Keep it inside the private workspace.
   "${trial[@]}" config --format json > "$model" || return 1
   if [[ " ${targets[*]} " == *' nginx '* || " ${targets[*]} " == *' php '* || " ${targets[*]} " == *' php74 '* ]]; then
@@ -991,8 +1036,7 @@ LDNMP_NETWORK_CHECK
     return 0
   fi
   [ "$SECONDS" -lt "$AUTO_DEADLINE" ] || { echo "预检超出维护窗口，未切换。" >&2; return 1; }
-  echo '所有候选已通过预检，开始逐个切换。'
-  # Apply independently so a failed service does not rewrite the remaining service definitions.
+  printf '%s 预检通过，开始切换。\n' "${targets[0]}"
   for service in "${targets[@]}"; do
     [ "$SECONDS" -lt "$AUTO_DEADLINE" ] || { echo "维护窗口已过，停止后续切换。" >&2; return 1; }
     attempted_service="$service"; phase=切换或验收
@@ -1005,7 +1049,6 @@ LDNMP_NETWORK_CHECK
     if [ ! -e "$work/$service.runtime.tar" ] && ldnmp_update_can_skip_recreate "$service" "${prepared_ids[$service]}" "${old_ids[$service]}" "$work/switch.yml" /home/web; then
       echo "$service 镜像和配置未变，运行正常，跳过重建。"
       ldnmp_auto_status "$service" "无补丁" || return 1
-      skipped+=("$service")
       attempted_service=
       continue
     fi
@@ -1108,7 +1151,6 @@ LDNMP_NETWORK_CHECK
       fi
       active_service=
       ldnmp_auto_status mysql "已更新 ${transition[mysql]}" || return 1
-      updated+=(mysql)
       attempted_service=
       ldnmp_mysql_cleanup_backup "$mysql_backup" || { echo "MySQL 已升级，但临时备份清理失败：$mysql_backup" >&2; return 1; }
       echo 'MySQL 已升级，已确认恢复可写且站点账号能读表，已删除升级前临时备份。'
@@ -1121,7 +1163,7 @@ LDNMP_NETWORK_CHECK
         curl --noproxy '*' -fsS --max-time 8 -o /dev/null -- "$AUTO_PROBE_URL"; }; }; then
       case "$service" in
         nginx|php|php74|redis)
-          trap '' INT TERM
+          trap '' INT TERM HUP
           if ldnmp_update_restore_service "$service" "$rollback_image" "$live" "$work" "${old_ids[$service]}"; then
             if [ "$(docker inspect --type container --format '{{.Image}}' "$service")" = "$rollback_image" ]; then
               unset 'php_snapshots[$service]'
@@ -1129,22 +1171,57 @@ LDNMP_NETWORK_CHECK
           else
             unset 'php_snapshots[$service]'
             echo "$service 自动恢复未确认，保留恢复镜像 $rollback_image，请检查容器日志。" >&2
+            [ -z "${AUTO_STOP:-}" ] || : > "$AUTO_STOP"
           fi ;;
         *) echo "$service 切换失败：未写入新标签，不自动降级或覆盖数据；检查容器和数据后再重建。" >&2 ;;
       esac
-      echo '更新未完成，后续服务未切换。' >&2
+      echo "$service 更新未完成。" >&2
       return 1
     fi
     active_ready=y
     cmp -s -- "$live" "$work/original" || { echo "$service 已切换，但 Compose 被其他操作修改，未覆盖配置。" >&2; return 1; }
-    cp -p -- "$work/switch.yml" "$work/publish.yml" && mv -fT -- "$work/publish.yml" "$live" && cp -p -- "$live" "$work/original" || return 1
+    if ! cmp -s -- "$work/switch.yml" "$live"; then
+      if ! { cp -p -- "$work/switch.yml" "$work/publish.yml" && mv -fT -- "$work/publish.yml" "$live"; }; then
+        [ -z "${AUTO_STOP:-}" ] || : > "$AUTO_STOP"
+        echo "$service 已启动，但配置保存失败，停止后续更新。" >&2; return 1
+      fi
+    fi
     active_service=
     ldnmp_auto_status "$service" "已更新 ${transition[$service]}" || return 1
-    updated+=("$service")
     attempted_service=
   done
   echo '更新完成，目标容器已通过运行检查。'
 )
+
+ldnmp_auto_apply_components() {
+  local plan="$1" one="$2" component row rc=0 result before compose_before="${2}.compose"
+  local AUTO_PLAN="$one" AUTO_STOP="${one}.stop"
+  while IFS= read -r row; do
+    component=${row%%$'\t'*}
+    if (( SECONDS >= AUTO_DEADLINE )); then echo '维护窗口已过，不再开始切换后续组件。' >&2; return 1; fi
+    if [ -e /home/.kejilion-mysql-upgrade-backup ] || [ -L /home/.kejilion-mysql-upgrade-backup ]; then
+      echo '存在未处理的 MySQL 恢复备份，停止后续更新。' >&2; return 1
+    fi
+    printf '%s\n' "$row" > "$one" || return 1
+    cp -- /home/web/docker-compose.yml "$compose_before" || return 1
+    before=0
+    [ -z "${AUTO_STATUS:-}" ] || before=$(wc -l < "$AUTO_STATUS") || return 1
+    if ldnmp_update_prepared switch </dev/null; then
+      continue
+    else
+      result=$?
+    fi
+    rc=1
+    if [ -n "${AUTO_STATUS:-}" ] && [ "$(wc -l < "$AUTO_STATUS")" = "$before" ]; then
+      ldnmp_auto_status "$component" '更新失败（预检或切换）' || return 1
+    fi
+    if [ "$result" -ge 128 ] || [ -e "$AUTO_STOP" ] || ! cmp -s -- "$compose_before" /home/web/docker-compose.yml; then
+      echo '任务中断或恢复未确认，停止后续切换。' >&2; return "$result"
+    fi
+    printf '%s 更新未完成；继续检查并处理下一独立组件。\n' "$component" >&2
+  done < "$plan"
+  return "$rc"
+}
 
 main() (
   local action=${1:---check} clock AUTO_EXECUTE=no AUTO_DEADLINE=0 AUTO_PLAN schedule=${LDNMP_SCHEDULE:-}
@@ -1174,7 +1251,7 @@ main() (
   trap 'rm -rf -- "$plan_dir"' EXIT
   AUTO_PLAN=$plan_dir/targets
   cp -p /home/web/docker-compose.yml "$plan_dir/original" || return 1
-  python3 - "$AUTO_PLAN" <<'LDNMP_AUTO_PLAN' || return 1
+  python3 - "$AUTO_PLAN" <<'LDNMP_AUTO_PLAN'
 import concurrent.futures, json, os as environ, pathlib, re, subprocess, sys, urllib.parse, urllib.request
 from hashlib import sha256
 
@@ -1291,19 +1368,24 @@ try:
             try:
                 row,message=job.result(); status(n,message); rows.append((n,row,message))
             except Exception as e: errors.append(str(e))
-        if errors: raise ValueError('; '.join(errors))
+        for error in errors: print(f'组件检查失败：{error}',file=sys.stderr)
 except Exception as e:
     sys.exit(f'预检未完成，整批不切换：{e}')
 with open(sys.argv[1],'w') as out:
     for n,row,message in rows:
         print(f'{n}：{message}'+('（不拉取、不编译）' if n.startswith('php') and not row and message=='无补丁' else ''))
         if row: print(*row,sep='\t',file=out)
+if errors: sys.exit(3)
 LDNMP_AUTO_PLAN
-  [ -s "$AUTO_PLAN" ] || return 0
-  [ "$AUTO_EXECUTE" = yes ] || { echo '仅检查元数据，未拉取、编译或切换。'; return 0; }
+  local plan_rc=$? update_rc=0
+  [ "$plan_rc" = 0 ] || [ "$plan_rc" = 3 ] || return 1
+  [ -s "$AUTO_PLAN" ] || { [ "$plan_rc" = 0 ]; return; }
+  [ "$AUTO_EXECUTE" = yes ] || { echo '仅检查元数据，未拉取、编译或切换。'; [ "$plan_rc" = 0 ]; return; }
   cmp -s /home/web/docker-compose.yml "$plan_dir/original" || { echo 'Compose 已变化，未切换。' >&2; return 1; }
   ldnmp_auto_docker_space || return 1
-  ldnmp_update_prepared switch
+  ldnmp_auto_apply_components "$AUTO_PLAN" "$plan_dir/component" || update_rc=$?
+  [ "$update_rc" = 0 ] || return "$update_rc"
+  [ "$plan_rc" = 0 ]
 )
 if [ "${1:-}" = --schedule-api ]; then
   echo 'ldnmp-schedule-v1'
