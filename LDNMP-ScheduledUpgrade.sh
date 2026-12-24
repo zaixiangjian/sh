@@ -508,25 +508,25 @@ LDNMP_PHP_RUNTIME
   docker cp -a - "$stock:/" < "$work/$service.runtime.tar" && docker start "$stock" >/dev/null || return 1
   ldnmp_php_update_modules "$stock" "$ioncube" || return 1
   if [ -n "$old" ]; then
-    local old_base extra
-    old_base=$(docker inspect -f '{{.Image}}' "$old") || return 1
-    docker run --rm --pull never --network none --entrypoint php "$old_base" -m > "$work/$service.base-modules" &&
-      docker exec "$old" php -m > "$work/$service.previous-modules" &&
-      docker exec "$stock" php -m > "$work/$service.next-modules" || return 1
-    extra=$(python3 - "$work/$service.base-modules" "$work/$service.previous-modules" "$work/$service.next-modules" <<'LDNMP_EXTRA_MODULES'
+    local extra sapi
+    for sapi in php php-fpm; do
+      timeout 15 docker exec "$old" "$sapi" -m > "$work/$service.$sapi.previous-modules" &&
+        timeout 15 docker exec "$stock" "$sapi" -m > "$work/$service.$sapi.next-modules" || return 1
+      extra=$(python3 - "$work/$service.$sapi.previous-modules" "$work/$service.$sapi.next-modules" <<'LDNMP_EXTRA_MODULES'
 from pathlib import Path
 import sys
 def modules(path):
     return {line.strip().lower() for line in Path(path).read_text().splitlines()
             if line.strip() and not line.startswith('[')}
-base, previous, candidate = map(modules, sys.argv[1:])
-print(', '.join(sorted(previous - base - candidate - {'ioncube loader'})))
+previous, candidate = map(modules, sys.argv[1:])
+print(', '.join(sorted(previous - candidate)))
 LDNMP_EXTRA_MODULES
-    ) || return 1
-    if [ -n "$extra" ]; then
-      printf '%s 有自定义 PHP 扩展未包含在新成品中：%s；未切换容器。\n' "$service" "$extra" >&2
-      return 1
-    fi
+      ) || return 1
+      if [ -n "$extra" ]; then
+        printf '%s 的 %s 有原环境扩展未包含在新成品中：%s；未切换容器。\n' "$service" "$sapi" "$extra" >&2
+        return 1
+      fi
+    done
   fi
   for i in 1 2 3 4 5; do
     if docker exec "$stock" php -r 'exit(@stream_socket_client($argv[1],$n,$e,1)?0:1);' \
@@ -914,9 +914,10 @@ ldnmp_update_prepared() (
   if ((${#php_targets[@]})); then
     # A rollback retags the original reference. Do not retag a reference shared
     # by both PHP services, even if only one is a candidate this round.
-    local php_ref php74_ref
+    local php_ref php74_ref declared_services
     php_ref=$("${dc[@]}" config --images php) || return 1
-    if grep -Fxq php74 < <("${dc[@]}" config --services); then
+    declared_services=$("${dc[@]}" config --services) || return 1
+    if grep -Fxq php74 <<< "$declared_services"; then
       php74_ref=$("${dc[@]}" config --images php74) || return 1
       if [ "${php_ref#docker.io/library/}" = "${php74_ref#docker.io/library/}" ]; then
         echo 'PHP 与 php74 共用同一个镜像标签，无法独立安全回滚，未切换。' >&2; return 1
@@ -1390,6 +1391,11 @@ LDNMP_AUTO_PLAN
 if [ "${1:-}" = --schedule-api ]; then
   echo 'ldnmp-schedule-v1'
 elif [[ ${1:-} = --apply || ${1:-} = --apply-anytime ]] && [ -f /home/web/docker-compose.yml ]; then
+  ldnmp_auto_run_logged "$@"
+else
+  main "$@"
+fi
+ then
   ldnmp_auto_run_logged "$@"
 else
   main "$@"
