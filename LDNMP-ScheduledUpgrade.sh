@@ -52,7 +52,7 @@ except (OSError, ValueError) as exc:
 }
 
 ldnmp_auto_run_logged() (
-  local logdir=/home/web/log/ldnmp-upgrade dir rc AUTO_STATUS source=手动执行
+  local logdir=/home/web/log/LDNMP-ScheduledUpgrade dir rc AUTO_STATUS source=手动执行
   local -a status
   [ "$EUID" -eq 0 ] || return 1
   for dir in /home/web /home/web/log "$logdir"; do
@@ -1197,7 +1197,7 @@ ldnmp_phpmyadmin_http() {
 
 main() (
   local action=${1:---check} clock AUTO_EXECUTE=no AUTO_DEADLINE=0 AUTO_PLAN schedule=${LDNMP_SCHEDULE:-}
-  [[ $# -le 1 && "$action" =~ ^--(check|apply|apply-anytime)$ ]] || { echo 'Usage: LDNMP-upgrade.sh [--check|--apply|--apply-anytime]' >&2; return 2; }
+  [[ $# -le 1 && "$action" =~ ^--(check|apply|apply-anytime)$ ]] || { echo 'Usage: LDNMP-ScheduledUpgrade.sh [--check|--apply|--apply-anytime]' >&2; return 2; }
   [ -f /home/web/docker-compose.yml ] || { echo '未安装 LDNMP，跳过。'; return 0; }
   [ "$EUID" = 0 ] && [ ! -L /home/web ] && [ ! -L /home/web/docker-compose.yml ] || return 1
   if [ "$action" = --apply ]; then
