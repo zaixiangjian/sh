@@ -1154,7 +1154,7 @@ with tarfile.open(sys.argv[1], 'r:gz') as archive:
     for item in archive:
         name = path(item.name)
         relative = name.removeprefix('web/').split('/')[0]
-        if relative == 'auto_cert_renewal.sh' or relative.startswith(('.auto_cert_renewal.', '.kejilion-update.work')):
+        if relative in ('auto_cert_renewal.sh', 'LDNMP-ScheduledUpgrade.sh', 'LDNMP-upgrade.sh') or relative.startswith(('.auto_cert_renewal.', '.kejilion-update.work', '.ldnmp-publish.')):
             continue
         if name in entries or not (item.isdir() or item.isfile() or item.issym() or item.islnk()):
             raise ValueError(f'重复或不支持的成员：{name}')
@@ -1321,6 +1321,12 @@ LDNMP_RESTORE_MOUNTS
       cp -p -- "$root/$line" "$work/web/$line" || return 1
     fi
   done
+  line=LDNMP-ScheduledUpgrade.sh
+  if [ -f "$root/$line" ] && [ ! -L "$root/$line" ] &&
+     [ "$(stat -c '%u:%g:%a' -- "$root/$line")" = 0:0:700 ] &&
+     grep -Fxq '# LDNMP_SCHEDULE_API=1' "$root/$line"; then
+    cp -p -- "$root/$line" "$work/web/$line" || return 1
+  fi
   [ "$(docker image inspect "mysql:$ldnmp_selected_mysql_version" --format '{{.Id}}')" = "$mysql_image" ] || {
     echo 'MySQL 目标镜像已变化，未停止原环境。' >&2; return 1;
   }
@@ -1782,6 +1788,151 @@ ldnmp_cert_renewal_sync() (
   fi
   return "$rc"
 )
+
+ldnmp_auto_upgrade_manage() (
+  local action="$1" hour="${2:-}" runner=/home/web/LDNMP-ScheduledUpgrade.sh base=/etc/systemd/system
+  local name=kejilion-ldnmp-upgrade marker='# Managed by K LDNMP automatic upgrade v1' scope stage f rc=0
+  local service="$base/$name.service" timer="$base/$name.timer" was_enabled=n was_active=n
+  ((EUID == 0)) && [ -d /run/systemd/system ] && command -v systemctl >/dev/null || { echo '需要 root 和运行中的 systemd。' >&2; return 1; }
+  exec 7>/run/kejilion-ldnmp-auto-log.lock && flock -n 7 || { echo '自动更新任务正在运行，请稍后再试。' >&2; return 1; }
+  exec 8>/run/kejilion-ldnmp-update.lock && flock -n 8 || { echo 'LDNMP 正在执行其他操作，请稍后再试。' >&2; return 1; }
+  [ ! -L /home/web ] && [ ! -L "$runner" ] || return 1
+  for f in "$service" "$timer"; do
+    [ ! -L "$f" ] || return 1
+    if [ -e "$f" ]; then
+      [ -f "$f" ] && grep -Fxq -- "$marker" "$f" || { echo "拒绝覆盖非本菜单管理的文件：$f" >&2; return 1; }
+    fi
+  done
+  if command systemctl is-active --quiet "$name.service"; then echo '自动更新任务正在运行，不中断。' >&2; return 1; fi
+  if [ "$action" = remove ]; then
+    if [ ! -e "$service" ] && [ ! -e "$timer" ]; then
+      if [ ! -e "$runner" ]; then echo '没有本菜单管理的定时任务或执行脚本。'; return 0; fi
+      [ -f "$runner" ] && [ "$(stat -c '%u:%g:%a' -- "$runner")" = 0:0:700 ] &&
+        grep -Fxq '# LDNMP_SCHEDULE_API=1' "$runner" || {
+          echo '没有本菜单管理的定时任务，且无法确认执行脚本归属，未删除。' >&2; return 1;
+        }
+      rm -f -- "$runner" && [ ! -e "$runner" ] || return 1
+      echo '定时任务已不存在，已清理遗留执行脚本，保留日志与网站数据。'
+      return 0
+    fi
+    if [ -f "$timer" ]; then command systemctl disable --now "$name.timer" || return 1; fi
+    rm -f -- "$timer" "$service" "$runner" && command systemctl daemon-reload || return 1
+    [ ! -e "$timer" ] && [ ! -e "$service" ] && [ ! -e "$runner" ] &&
+      ! command systemctl is-active --quiet "$name.timer" || return 1
+    echo '已卸载定时任务和执行脚本，保留日志与网站数据。'
+    return 0
+  fi
+  [[ "$action" = install || "$action" = update ]] && [[ "$hour" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || return 1
+  if [ "$action" = install ] && { [ -e "$service" ] || [ -e "$timer" ]; }; then echo '任务已安装，请使用 2. 更新。'; return 1; fi
+  if [ "$action" = update ] && [ ! -f "$timer" ]; then echo '任务尚未安装，请使用 1. 安装。'; return 1; fi
+  [ -f /home/web/docker-compose.yml ] && [ ! -L /home/web/docker-compose.yml ] || { echo '未安装 LDNMP，不下载脚本。'; return 1; }
+  for f in /home/web/.kejilion-install-{socket,expand,nginx}; do [ ! -e "$f" ] && [ ! -L "$f" ] || { echo '安装尚未完成，不启用任务。'; return 1; }; done
+  scope=$(ldnmp_auto_upgrade_scope) || return 1
+  stage=$(mktemp -d /run/kejilion-ldnmp-manager.XXXXXXXX) || return 1
+  trap 'rm -rf -- "$stage"' EXIT
+  curl -fsSL --connect-timeout 5 --max-time 20 --retry 1 -o "$stage/runner" \
+    'https://raw.githubusercontent.com/zaixiangjian/sh/main/LDNMP-ScheduledUpgrade.sh' &&
+    bash -n "$stage/runner" && grep -Fxq '# LDNMP_SCHEDULE_API=1' "$stage/runner" || {
+      echo '远程执行脚本缺失、不兼容或校验失败，未变更原任务。' >&2; return 1;
+    }
+  printf '%s\n' "$marker" '[Unit]' 'Description=Managed LDNMP update' 'ConditionPathIsRegular=/home/web/LDNMP-ScheduledUpgrade.sh' \
+    '[Service]' 'Type=oneshot' "Environment=LDNMP_SCHEDULE=$hour" 'ExecStart=/bin/bash /home/web/LDNMP-ScheduledUpgrade.sh --apply' > "$stage/$name.service" || return 1
+  printf '%s\n' "$marker" '[Unit]' 'Description=Daily LDNMP update in Beijing time' '[Timer]' \
+    "OnCalendar=*-*-* $hour:00 Asia/Shanghai" 'Persistent=false' 'AccuracySec=1s' '[Install]' 'WantedBy=timers.target' > "$stage/$name.timer" || return 1
+  systemd-analyze calendar "*-*-* $hour:00 Asia/Shanghai" >/dev/null &&
+    systemd-analyze verify "$stage/$name.service" "$stage/$name.timer" || return 1
+  for f in "$runner" "$service" "$timer"; do [ ! -e "$f" ] || cp -p -- "$f" "$stage/old.${f##*/}" || return 1; done
+  command systemctl is-enabled --quiet "$name.timer" && was_enabled=y
+  command systemctl is-active --quiet "$name.timer" && was_active=y
+  if [ "$action" = update ] && [ "$was_enabled$was_active" = yy ] &&
+     [ "$(stat -c '%u:%g:%a' -- "$runner" 2>/dev/null)" = 0:0:700 ] &&
+     cmp -s -- "$stage/runner" "$runner" && cmp -s -- "$stage/$name.service" "$service" &&
+     cmp -s -- "$stage/$name.timer" "$timer"; then
+    echo "执行脚本和时间未变化：$scope；每天北京时间 $hour。"
+    command systemctl list-timers --all "$name.timer" --no-pager
+    return
+  fi
+  ldnmp_auto_publish() {
+    local src="$1" dst="$2" perm="$3" tmp
+    tmp=$(mktemp "${dst%/*}/.ldnmp-publish.XXXXXXXX") || return 1
+    if ! command install -m "$perm" -o root -g root -- "$src" "$tmp" || ! mv -fT -- "$tmp" "$dst"; then rm -f -- "$tmp"; return 1; fi
+  }
+  if ! cmp -s -- "$stage/runner" "$runner" || [ "$(stat -c '%u:%g:%a' "$runner" 2>/dev/null)" != 0:0:700 ]; then
+    ldnmp_auto_publish "$stage/runner" "$runner" 0700 || rc=1
+  fi
+  if ((rc == 0)); then
+    ldnmp_auto_publish "$stage/$name.service" "$service" 0644 &&
+      ldnmp_auto_publish "$stage/$name.timer" "$timer" 0644 && command systemctl daemon-reload &&
+      command systemctl enable "$name.timer" && command systemctl restart "$name.timer" &&
+      command systemctl is-enabled --quiet "$name.timer" && command systemctl is-active --quiet "$name.timer" &&
+      cmp -s -- "$stage/runner" "$runner" && cmp -s -- "$stage/$name.service" "$service" &&
+      cmp -s -- "$stage/$name.timer" "$timer" || rc=1
+  fi
+  if ((rc != 0)); then
+    local recovered=y mode
+    command systemctl disable --now "$name.timer" >/dev/null 2>&1 || :
+    for f in "$runner" "$service" "$timer"; do
+      if [ -f "$stage/old.${f##*/}" ]; then
+        mode=$(stat -c '%a' "$stage/old.${f##*/}") && ldnmp_auto_publish "$stage/old.${f##*/}" "$f" "$mode" || recovered=n
+      else rm -f -- "$f" || recovered=n; fi
+    done
+    command systemctl daemon-reload || recovered=n
+    [ "$was_enabled" != y ] || command systemctl enable "$name.timer" || recovered=n
+    [ "$was_active" != y ] || command systemctl start "$name.timer" || recovered=n
+    echo "自动更新设置失败；原设置恢复：$recovered。" >&2; return 1
+  fi
+  echo "已设置：$scope；每天北京时间 $hour。未手动触发更新。"
+  command systemctl list-timers --all "$name.timer" --no-pager
+)
+
+ldnmp_auto_upgrade_scope() {
+  timeout 15 docker compose --project-directory /home/web -f /home/web/docker-compose.yml config --format json | python3 -c '
+import json, subprocess, sys
+m=json.load(sys.stdin); services=set(m["services"])
+if services=={"nginx"}: scope="仅更新 Nginx"
+elif {"nginx","redis","mysql","php"}<=services<={"nginx","redis","mysql","php","php74"}: scope="更新已部署的 LDNMP 组件"
+else: sys.exit("不是受支持的已安装环境。")
+for n in sorted(services):
+    ids=subprocess.check_output(["docker","compose","--project-directory","/home/web","-f","/home/web/docker-compose.yml","ps","-a","-q","--no-trunc",n],timeout=8).decode().split()
+    if len(ids)!=1: sys.exit(f"未安装或未识别到组件：{n}")
+    c=json.loads(subprocess.check_output(["docker","inspect","--type","container",ids[0]],timeout=8))[0]; l=c["Config"]["Labels"]
+    if c["Name"]!="/"+n or l.get("com.docker.compose.project")!=m["name"] or l.get("com.docker.compose.project.working_dir")!="/home/web" or l.get("com.docker.compose.service")!=n:
+        sys.exit(f"组件归属不明：{n}")
+print(scope)'
+}
+
+ldnmp_auto_upgrade_status_label() {
+  if command systemctl is-enabled --quiet kejilion-ldnmp-upgrade.timer 2>/dev/null &&
+     command systemctl is-active --quiet kejilion-ldnmp-upgrade.timer 2>/dev/null; then
+    printf '（%b已有定时更新%b）' "${gl_lv:-}" "${gl_bai:-}"
+  else
+    printf '（%b暂无定时更新%b）' "${gl_hong:-}" "${gl_bai:-}"
+  fi
+}
+
+ldnmp_auto_upgrade_menu() {
+  local action clock current state
+  while true; do
+    current=$(grep -oE '^Environment=LDNMP_SCHEDULE=[0-9]{2}:[0-9]{2}$' /etc/systemd/system/kejilion-ldnmp-upgrade.service 2>/dev/null) || current=
+    current=${current##*=}
+    state=未安装
+    if [ -n "$current" ]; then
+      if command systemctl is-active --quiet kejilion-ldnmp-upgrade.timer; then state=已启用; else state=已安装但未运行; fi
+    fi
+    printf '\n自动检测更新：%s\n执行时间（北京时间）：%s\n' "$state" "${current:-未设置}"
+    printf '%s\n' '1. 安装' '2. 更新脚本或时间' '3. 卸载' '0. 返回'
+    read -r -p '请选择：' action || return 0
+    case "$action" in
+      1|2)
+        read -r -p "北京时间 HH:MM（回车使用 ${current:-23:30}）：" clock || return 0
+        if [ "$action" = 1 ]; then action=install; else action=update; fi
+        ldnmp_auto_upgrade_manage "$action" "${clock:-${current:-23:30}}" || echo '操作未完成，请检查上方提示。' ;;
+      3) ldnmp_auto_upgrade_manage remove || echo '卸载未完成，请检查上方提示。' ;;
+      0) return 0 ;;
+      *) echo '无效的选择。' ;;
+    esac
+  done
+}
 
 ldnmp_cert_renewal_on_entry() {
   local mounts
@@ -2925,6 +3076,19 @@ ldnmp_mysql_cleanup_backup() {
     rm -rf --one-file-system -- "$1" && [ ! -e "$1" ] && [ ! -L "$1" ]
 }
 
+ldnmp_mysql_check_backup_space() {
+  local data="$1" dest="$2" copies="$3" bytes available
+  bytes=$(timeout 30 du -sx --block-size=1 -- "$data") || return 1
+  bytes=${bytes%%[[:space:]]*}
+  available=$(df -B1 --output=avail -- "$dest") || return 1
+  available=${available##*$'\n'}
+  read -r available <<< "$available"
+  [[ "$bytes" =~ ^[0-9]+$ && "$available" =~ ^[0-9]+$ ]] &&
+    (( available >= copies * bytes + 1024 * 1024 * 1024 )) || {
+      echo 'MySQL 冷备份、试升或回滚所需磁盘空间不足，未停库。' >&2; return 1;
+    }
+}
+
 ldnmp_mysql_probe_upgrade() {
   local probe="$1" image_id="$2" data="$3" password="$4" inventory="${5:-}" deadline=$((SECONDS + 300)) version
   local -a network_args=(--skip-networking)
@@ -2974,10 +3138,12 @@ ldnmp_mysql_rollback_cutover() {
   local live="$1" work="$2" backup="$3" source="$4" image="$5"
   local -a dc=(docker compose --project-directory "${live%/*}" -f "$live")
   cmp -s -- "$live" "$work/mysql-held.yml" &&
-    [ -d "$backup/mysql" ] && [ ! -L "$source" ] || return 1
+    [ -f "$backup/copy-complete" ] && [ -d "$backup/mysql" ] && [ ! -L "$source" ] || return 1
+  cp -a --reflink=auto --sparse=always -- "$backup/mysql" "$backup/mysql.restore" || return 1
+  cmp -s -- "$live" "$work/mysql-held.yml" || return 1
   "${dc[@]}" rm --stop --force mysql || return 1
   mv -T -- "$source" "$backup/mysql.failed" &&
-    cp -a --reflink=auto --sparse=always -- "$backup/mysql" "$source" &&
+    mv -T -- "$backup/mysql.restore" "$source" &&
     mv -fT -- "$work/mysql-rollback.yml" "$live" || return 1
   ldnmp_update_switch_service mysql "$image" "$live" "${live%/*}" &&
     ldnmp_mysql_site_inventory > "$work/mysql-sites.rollback" &&
@@ -3021,7 +3187,7 @@ ldnmp_update_prepared() (
   (umask 077; mkdir -- "$work") || return 1
   ldnmp_cleanup_update() {
     local status="$1" snapshot
-    local probe_clean=y
+    local probe_clean=y keep_work=n
     trap '' INT TERM HUP
     if [ -n "$mysql_probe" ] && ! ldnmp_mysql_remove_probe "$mysql_probe"; then probe_clean=n; status=1; fi
     if [ "$mysql_rollback_armed" = y ]; then
@@ -3029,7 +3195,7 @@ ldnmp_update_prepared() (
         echo 'MySQL 切换失败，已恢复原数据库并验证业务表，已删除临时备份。' >&2
       else
         echo "MySQL 回滚未确认，保留备份 $mysql_backup 与工作目录 $work。" >&2
-        probe_clean=n
+        keep_work=y
       fi
       status=1
     fi
@@ -3046,9 +3212,9 @@ ldnmp_update_prepared() (
       fi
     fi
     for snapshot in "${php_snapshots[@]}"; do docker image rm "$snapshot" >/dev/null 2>&1 || :; done
-    if [ "$probe_clean" = y ]; then
-      rm -rf -- "$work"
-    else
+    if [ "$probe_clean" = y ] && [ "$keep_work" = n ]; then
+      rm -rf --one-file-system -- "$work" || status=1
+    elif [ "$probe_clean" = n ]; then
       echo "试升容器清理未确认，保留工作目录：$work" >&2
     fi
     if [ "$choice" = all ] && [ "$mode" = switch ]; then
@@ -3244,7 +3410,6 @@ LDNMP_NETWORK_CHECK
     [ "$service" != php74 ] || service_ioncube="$php74_ioncube"
     if [ "$service" = mysql ]; then
       local confirm_mysql stop_state mysql_events mysql_ro mysql_sro rollback_tag source_dev backup_dev
-      mysql_source=$(ldnmp_mysql_upgrade_source "$model" "${old_ids[mysql]}") || return 1
       source_dev=$(stat -c %d -- "$mysql_source") && backup_dev=$(stat -c %d -- /home) &&
         [ "$source_dev" = "$backup_dev" ] && ! mountpoint -q -- "$mysql_source" || {
           echo 'MySQL 数据目录与固定回滚目录不在同一文件系统，或数据目录本身是挂载点；未停库。' >&2; return 1;
@@ -3266,6 +3431,7 @@ LDNMP_NETWORK_CHECK
         ldnmp_mysql_check_site_tables "$work/mysql-sites.before" "$work/mysql-sites.sql" || {
           echo '升级前无法用站点数据库账号读取现有业务表，未停止 MySQL。若有使用独立账号的库，请先核对。' >&2; return 1;
         }
+      ldnmp_mysql_check_backup_space "$mysql_source" /home 2 || return 1
       mysql_backup=/home/.kejilion-mysql-upgrade-backup
       (umask 077; mkdir -- "$mysql_backup") || { echo "固定备份目录 $mysql_backup 无法创建；若有上次备份，请先核对，未覆盖。" >&2; return 1; }
       cp -p -- "$live" "$mysql_backup/docker-compose.before.yml" &&
@@ -3274,7 +3440,7 @@ LDNMP_NETWORK_CHECK
       mysql_restart_old=y
       docker stop -t 120 "${old_ids[mysql]}" >/dev/null || return 1
       stop_state=$(docker inspect --type container --format '{{.State.Status}} {{.State.ExitCode}}' "${old_ids[mysql]}") || return 1
-      [ "$stop_state" = 'exited 0' ] || { echo 'MySQL 未正常关闭，取消跨版本升级。' >&2; return 1; }
+      [ "$stop_state" = 'exited 0' ] || { echo 'MySQL 未正常关闭，取消更新。' >&2; return 1; }
       cp -a --reflink=auto --sparse=always -- "$mysql_source" "$mysql_backup/mysql" &&
         touch "$mysql_backup/copy-complete" || { echo "冷备份不完整：$mysql_backup" >&2; return 1; }
       echo "已保留升级前冷备份：$mysql_backup"
@@ -3282,8 +3448,9 @@ LDNMP_NETWORK_CHECK
         cp -a --reflink=auto --sparse=always -- "$mysql_backup/mysql" "$work/mysql-probe-data" || return 1
         mysql_probe=kejilion-mysql-update-probe
         ldnmp_mysql_probe_upgrade "$mysql_probe" "${prepared_ids[mysql]}" "$work/mysql-probe-data" "$mysql_password" || return 1
+        mysql_probe= mysql_password=
+        rm -rf --one-file-system -- "$work/mysql-probe-data" || return 1
       fi
-      mysql_probe= mysql_password=
       cmp -s -- "$live" "$work/original" &&
         [ "$(docker inspect --type container --format '{{.Id}} {{.State.Status}}' mysql)" = "${old_ids[mysql]} exited" ] &&
         [ "$(docker image inspect "${prepared_tags[mysql]}" --format '{{.Id}}')" = "${prepared_ids[mysql]}" ] || return 1
@@ -6561,7 +6728,7 @@ linux_ldnmp() {
 	echo -e "${gl_huang}35.  ${gl_bai}站点防御程序"
 	echo -e "${gl_huang}------------------------"
 	echo -e "${gl_huang}36.  ${gl_bai}优化LDNMP环境"
-	echo -e "${gl_huang}37.  ${gl_bai}更新LDNMP环境"
+	printf '%b更新LDNMP环境%s\n' "${gl_huang}37.  ${gl_bai}" "$(ldnmp_auto_upgrade_status_label)"
 	echo -e "${gl_huang}38.  ${gl_bai}卸载LDNMP环境"
 	echo -e "${gl_huang}------------------------"
 	echo -e "${gl_huang}0.   ${gl_bai}返回主菜单"
@@ -7271,7 +7438,9 @@ linux_ldnmp() {
 	  if [ "$restore_mode" == "2" ]; then
 		  echo "仅解压到 /home/，同名文件会被覆盖；不会停止容器或安装环境。"
 		  echo -e "${gl_huang}正在解压 $filename ...${gl_bai}"
-		  if (cd /home/ && tar --exclude='web/auto_cert_renewal.sh' --exclude='web/.auto_cert_renewal.*' -xzf "$filename"); then
+		  if (cd /home/ && tar --exclude='web/auto_cert_renewal.sh' --exclude='web/.auto_cert_renewal.*' \
+		    --exclude='web/LDNMP-ScheduledUpgrade.sh' --exclude='web/LDNMP-upgrade.sh' \
+		    --exclude='web/.ldnmp-publish.*' -xzf "$filename"); then
 			  echo "解压完成，未安装或启动LDNMP环境。"
 		  else
 			  echo "解压失败，请检查备份文件及上方错误。"
@@ -7385,6 +7554,7 @@ linux_ldnmp() {
 		  ldnmp_show_php74_update
 		  echo "8. 启动/重启 nginx"
 		  echo "9. 停止 nginx"
+		  printf '10. 自动检测更新%s\n' "$(ldnmp_auto_upgrade_status_label)"
 		  echo "0. 返回上一级"
 		  echo "------------------------"
 		  read -e -p "请输入你的选择: " sub_choice || break
@@ -7463,6 +7633,9 @@ linux_ldnmp() {
 			  else
 			    echo "未能确认 nginx 已停止，请检查 Docker 状态。" >&2
 			  fi
+				  ;;
+			  10)
+			  ldnmp_auto_upgrade_menu
 				  ;;
 
 			  0)
