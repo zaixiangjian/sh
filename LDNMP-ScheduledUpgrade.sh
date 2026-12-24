@@ -513,8 +513,6 @@ ldnmp_update_readiness() {
         docker exec "$service" php -r 'exit(@fsockopen("127.0.0.1",9000,$e,$m,1) ? 0 : 1);' >/dev/null 2>&1 && return 0 ;;
       nginx)
         docker exec nginx sh -ec 'test -s /var/run/nginx.pid && kill -0 "$(cat /var/run/nginx.pid)" && nginx -t' >/dev/null 2>&1 && return 0 ;;
-      phpmyadmin)
-        ldnmp_phpmyadmin_http "$service" && return 0 ;;
     esac
     sleep 2
   done
@@ -568,8 +566,8 @@ LDNMP_NGINX_CHECK
 }
 
 ldnmp_update_restore_service() {
-  local service="$1" previous_image="$2" live="$3" work="$4" previous_container="$5" current previous_ref rollback_ref suffix
-  case "$service" in nginx|php|php74|phpmyadmin|redis) ;; *) return 1 ;; esac
+  local service="$1" previous_image="$2" live="$3" work="$4" previous_container="$5" current previous_ref
+  case "$service" in nginx|php|php74|redis) ;; *) return 1 ;; esac
   if [ "$service" = redis ] && [ "${redis_same_version:-n}" != y ]; then
     echo 'Redis 版本已变化，不用旧镜像直接打开可能已改写的持久化文件，请人工恢复。' >&2
     return 1
@@ -577,24 +575,9 @@ ldnmp_update_restore_service() {
   cmp -s -- "$live" "$work/original" || return 1
   previous_ref=$(set -o pipefail; docker compose --project-directory "${live%/*}" -f "$work/before-service.yml" config --format json |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["services"][sys.argv[1]]["image"])' "$service") || return 1
-  rollback_ref="$previous_ref"
-  if [ "$(docker image inspect --format '{{.Id}}' "$previous_ref" 2>/dev/null)" != "$previous_image" ]; then
-    case "$service:$previous_ref" in
-      php:php:*|php74:php:*) suffix="${previous_ref#php:}" ;;
-      php:kejilion-rollback/*|php74:kejilion-rollback/*) suffix="${previous_ref##*:}"; suffix="${suffix%-*}" ;;
-      php:*|php74:*)
-        suffix=$(docker image inspect --format '{{index .Config.Labels "org.kejilion.ldnmp.php-base"}}' "$previous_image") || return 1
-        suffix="${suffix#php:}" ;;
-      *) suffix="$service" ;;
-    esac
-    [[ "$suffix" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
-    rollback_ref="kejilion-rollback/$service:$suffix-${previous_image#sha256:}"
-    docker image tag "$previous_image" "$rollback_ref" || return 1
-  fi
-  cp -p -- "$work/before-service.yml" "$work/restore.yml" &&
-    ldnmp_compose_set_image "$service" "$rollback_ref" "$work/restore.yml" || return 1
-  case "$service" in php|php74) ldnmp_prepare_php_socket_binds "$work/restore.yml" "${live%/*}" "$service" || return 1 ;; esac
-  cmp -s -- "$live" "$work/original" && mv -fT -- "$work/restore.yml" "$live" || return 1
+  docker image tag "$previous_image" "$previous_ref" &&
+    [ "$(docker image inspect --format '{{.Id}}' "$previous_ref")" = "$previous_image" ] &&
+    cmp -s -- "$live" "$work/original" || return 1
   current=$(docker inspect --type container --format '{{.Id}}' "$service" 2>/dev/null) || current=
   if [ "$current" != "$previous_container" ] || ! ldnmp_update_readiness "$service"; then
     docker compose --project-directory "${live%/*}" -f "$live" \
@@ -605,7 +588,11 @@ ldnmp_update_restore_service() {
   if [[ "$service" = php || "$service" = php74 ]] && docker inspect --type container nginx >/dev/null 2>&1; then
     docker exec nginx nginx -t && docker exec nginx nginx -s reload || return 1
   fi
-  echo "$service 已恢复运行，Compose 使用回滚镜像 $rollback_ref。" >&2
+  if [ "$service" = redis ]; then
+    [ "$(docker exec redis redis-cli CONFIG SET maxmemory 512mb)" = OK ] &&
+      [ "$(docker exec redis redis-cli CONFIG SET maxmemory-policy allkeys-lru)" = OK ] || return 1
+  fi
+  echo "$service 已恢复运行，Compose 保留原标签 $previous_ref。" >&2
 }
 
 ldnmp_update_switch_service() {
@@ -642,7 +629,7 @@ ldnmp_update_can_skip_recreate() {
   [ "$running" = "$container_id $image_id $hash" ] && ldnmp_update_readiness "$service"
 }
 
-ldnmp_mysql_update_path() {
+ldnmp_mysql_require_new_patch() {
   python3 - "$1" "$2" <<'LDNMP_MYSQL_CHECK'
 import sys, re
 def ver(text):
@@ -654,8 +641,8 @@ old, new = map(ver, sys.argv[1:])
 source, target = ('.'.join(map(str, v)) for v in (old, new))
 if new < old:
     sys.exit(f'禁止 MySQL 降级：{source} → {target}。')
-# Compatibility is determined by the target server upgrading an isolated data copy.
-print('same' if new[:2] == old[:2] else 'cross')
+if new[:2] != old[:2] or new == old:
+    sys.exit(f'自动任务仅更新 MySQL 同线新补丁：{source} → {target}。')
 LDNMP_MYSQL_CHECK
 }
 
@@ -694,13 +681,6 @@ ldnmp_mysql_probe_available() {
     return 1
   fi
   return 0
-}
-
-ldnmp_mysql_remove_probe() {
-  local names
-  docker rm -f "$1" >/dev/null 2>&1 && return 0
-  names=$(docker ps -a --format '{{.Names}}') || return 1
-  ! grep -Fxq -- "$1" <<< "$names"
 }
 
 ldnmp_mysql_site_inventory() {
@@ -744,36 +724,6 @@ ldnmp_mysql_cleanup_backup() {
     rm -rf --one-file-system -- "$1" && [ ! -e "$1" ] && [ ! -L "$1" ]
 }
 
-ldnmp_mysql_probe_upgrade() {
-  local probe="$1" image_id="$2" data="$3" password="$4" inventory="${5:-}" deadline=$((SECONDS + 300)) version
-  local -a network_args=(--skip-networking)
-  [ -z "$inventory" ] || network_args=(--bind-address=127.0.0.1)
-  timeout 30 docker run -d --name "$probe" --network none --pull never \
-    --mount "type=bind,src=$data,dst=/var/lib/mysql" "$image_id" "${network_args[@]}" --upgrade=AUTO >/dev/null || return 1
-  while ((SECONDS < deadline)); do
-    if version=$(MYSQL_PWD="$password" timeout 5 docker exec -e MYSQL_PWD "$probe" sh -ec '
-      test "$(cat /proc/1/comm)" = mysqld
-      exec mysql --protocol=socket -uroot -Nse "SELECT VERSION()"
-    ' 2>/dev/null) && [ -n "$version" ]; then
-      if [ -n "$inventory" ]; then
-        MYSQL_ROOT_PASSWORD="$password" ldnmp_mysql_site_inventory "$probe" > "$inventory" &&
-          ldnmp_mysql_check_site_tables "$inventory" "$inventory.sql" "$probe" || {
-            echo '隔离副本的站点账号读表验证失败，未切换。' >&2; return 1;
-          }
-      fi
-      echo "MySQL 数据副本升级并通过查询：$version"
-      ldnmp_mysql_remove_probe "$probe"
-      return $?
-    fi
-    [ "$(timeout 5 docker inspect --type container --format '{{.State.Running}}' "$probe")" = true ] || break
-    sleep 2
-  done
-  echo 'MySQL 数据副本升级或查询失败，未启动生产新版。' >&2
-  echo '如果日志提示不支持直升，请按 MySQL 官方路径先升级到所需中间版本。' >&2
-  timeout 5 docker logs --tail 60 "$probe" >&2 || :
-  return 1
-}
-
 ldnmp_mysql_root_sql() {
   timeout 15 docker exec mysql sh -ec 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql --protocol=socket -uroot -Nse "$1"' sh "$1"
 }
@@ -790,14 +740,19 @@ ldnmp_mysql_verify_writable_cutover() {
 }
 
 ldnmp_mysql_rollback_cutover() {
-  local live="$1" work="$2" backup="$3" source="$4" image="$5"
+  local live="$1" work="$2" backup="$3" source="$4" image="$5" previous_ref
   local -a dc=(docker compose --project-directory "${live%/*}" -f "$live")
   cmp -s -- "$live" "$work/mysql-held.yml" &&
-    [ -d "$backup/mysql" ] && [ ! -L "$source" ] || return 1
+    [ -f "$backup/copy-complete" ] && [ -d "$backup/mysql" ] && [ ! -L "$source" ] || return 1
+  cp -a --reflink=auto --sparse=always -- "$backup/mysql" "$backup/mysql.restore" || return 1
+  previous_ref=$(docker compose --project-directory "${live%/*}" -f "$backup/docker-compose.before.yml" config --images mysql) || return 1
+  [ -n "$previous_ref" ] && cmp -s -- "$live" "$work/mysql-held.yml" || return 1
   "${dc[@]}" rm --stop --force mysql || return 1
   mv -T -- "$source" "$backup/mysql.failed" &&
-    cp -a --reflink=auto --sparse=always -- "$backup/mysql" "$source" &&
-    mv -fT -- "$work/mysql-rollback.yml" "$live" || return 1
+    mv -T -- "$backup/mysql.restore" "$source" &&
+    docker image tag "$image" "$previous_ref" &&
+    cp -p -- "$backup/docker-compose.before.yml" "$work/mysql-restore.publish" &&
+    mv -fT -- "$work/mysql-restore.publish" "$live" || return 1
   ldnmp_update_switch_service mysql "$image" "$live" "${live%/*}" &&
     ldnmp_mysql_site_inventory > "$work/mysql-sites.rollback" &&
     cmp -s -- "$backup/site-tables.before" "$work/mysql-sites.rollback" &&
@@ -806,24 +761,15 @@ ldnmp_mysql_rollback_cutover() {
 }
 
 ldnmp_update_prepared() (
-  local choice="$1" mysql_version="${2:-}" php_version="${3:-}" ioncube="${4:-n}" mode="${5:-switch}"
-  local php74_version="${6:-}" php74_ioncube="${7:-$ioncube}"
-  local live=/home/web/docker-compose.yml work candidate model service base tag old_version new_version services changes service_ioncube nginx_mode preflight_php_tag
+  local mode="${1:-switch}" ioncube=n php74_ioncube=n
+  local live=/home/web/docker-compose.yml work candidate model service tag old_version new_version changes service_ioncube nginx_mode preflight_php_tag
   local -a targets=() php_targets=() dc=(docker compose --project-directory /home/web -f "$live")
   local -A prepared_ids=() old_ids=() prepared_tags=() running_images=() php_snapshots=()
   local active_service= active_rollback= active_ready=n redis_extension_version=
-  local mysql_update_kind= mysql_source= mysql_backup= mysql_probe= mysql_password= mysql_restart_old=n mysql_rollback_armed=n
+  local mysql_source= mysql_backup= mysql_restart_old=n mysql_rollback_armed=n
   local -a updated=() skipped=()
   local attempted_service= redis_same_version=n redis_old_version redis_new_version
   [ "$EUID" -eq 0 ] && [ -s "$live" ] && [ ! -L "$live" ] && [ ! -L /home/web ] || return 1
-  if [[ "$mysql_version" != '' && "$mysql_version" != latest && ! "$mysql_version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-    echo 'MySQL 版本格式错误。'; return 1
-  fi
-  case "$php_version" in '') ;; *[!0-9.]*|.*|*.) echo 'PHP 版本格式错误。'; return 1;; esac
-  if [ -n "$php74_version" ]; then
-    [[ "$choice" = all || "$choice" = php74 ]] && [[ "$php74_version" =~ ^[0-9]{1,2}\.[0-9]{1,2}$ ]] || return 1
-  fi
-  [[ "$php74_ioncube" = y || "$php74_ioncube" = n ]] || return 1
   flock -n 8 || return 1 # lock inherited from main
   # Fixed private staging slot under the update lock; no accumulating backup files.
   work=/home/web/.kejilion-update.work
@@ -839,22 +785,21 @@ ldnmp_update_prepared() (
   (umask 077; mkdir -- "$work") || return 1
   ldnmp_cleanup_update() {
     local status="$1" snapshot
-    local probe_clean=y
+    local keep_work=n
     trap '' INT TERM HUP
-    if [ -n "$mysql_probe" ] && ! ldnmp_mysql_remove_probe "$mysql_probe"; then probe_clean=n; status=1; fi
     if [ "$mysql_rollback_armed" = y ]; then
       if ldnmp_mysql_rollback_cutover "$live" "$work" "$mysql_backup" "$mysql_source" "${running_images[mysql]}"; then
         echo 'MySQL 切换失败，已恢复原数据库并验证业务表，已删除临时备份。' >&2
       else
         echo "MySQL 回滚未确认，保留备份 $mysql_backup 与工作目录 $work。" >&2
-        probe_clean=n
+        keep_work=y
       fi
       status=1
     fi
     if [ "$mysql_restart_old" = y ]; then
       if docker start "${old_ids[mysql]}" >/dev/null && ldnmp_update_readiness mysql; then
         echo '未启动生产新版，已恢复原 MySQL 容器。' >&2
-        if [ -n "$mysql_backup" ] && [ -d "$mysql_backup" ] && [ "$probe_clean" = y ]; then
+        if [ -n "$mysql_backup" ] && [ -d "$mysql_backup" ]; then
           ldnmp_mysql_check_site_tables "$work/mysql-sites.before" "$work/mysql-sites.recovered.sql" &&
             ldnmp_mysql_cleanup_backup "$mysql_backup" || status=1
         fi
@@ -865,15 +810,13 @@ ldnmp_update_prepared() (
     fi
     ldnmp_auto_cleanup_builds || status=1
     for snapshot in "${php_snapshots[@]}"; do docker image rm "$snapshot" >/dev/null 2>&1 || :; done
-    if [ "$probe_clean" = y ]; then
-      rm -rf -- "$work"
-    else
-      echo "试升容器清理未确认，保留工作目录：$work" >&2
+    if [ "$keep_work" = n ]; then
+      rm -rf --one-file-system -- "$work" || status=1
     fi
     if [ "$status" != 0 ] && [ -n "$attempted_service" ]; then
       ldnmp_auto_status "$attempted_service" "更新失败（${phase:-预检}）" || :
     fi
-    if [ "$choice" = all ] && [ "$mode" = switch ]; then
+    if [ "$mode" = switch ]; then
       printf '本次更新结果：\n已完成：%s\n已跳过：%s\n未完成：%s\n未执行：%s\n' "${updated[*]:-无}" "${skipped[*]:-无}" "${attempted_service:-无}" "$(for item in "${targets[@]}"; do [[ " ${updated[*]} ${skipped[*]} $attempted_service " == *" $item "* ]] || printf '%s ' "$item"; done)" >&2
     fi
     exit "$status"
@@ -904,7 +847,7 @@ ldnmp_update_prepared() (
   cp -p -- "$live" "$work/original" && cp -p -- "$live" "$candidate" || return 1
   local -a trial=(docker compose --project-directory /home/web -f "$candidate")
 
-  local -A expected_ids=() selected_refs=() selected_manifests=()
+  local -A expected_ids=() selected_refs=() selected_manifests=() original_refs=()
   local -A transition=()
   local row ref digest config_id container_id loader change phase=预检
   while IFS=$'\t' read -r row ref digest config_id container_id loader change; do
@@ -915,10 +858,25 @@ ldnmp_update_prepared() (
       php74) php_targets+=(php74); php74_ioncube=$loader ;;
     esac
     [ "$(docker inspect --type container --format '{{.Id}} {{.State.Running}}' "$row")" = "$container_id true" ] || return 1
-    ldnmp_compose_set_image "$row" "$ref" "$candidate" || return 1
+    original_refs[$row]=$("${dc[@]}" config --images "$row") || return 1
+    local original_ref=${original_refs[$row]}
+    [ "${original_ref#docker.io/library/}" = "$ref" ] || {
+      echo "$row 的 Compose 标签已变化，未切换。" >&2; return 1;
+    }
+    ldnmp_compose_set_image "$row" "docker.io/library/${ref%%:*}@$digest" "$candidate" || return 1
   done < "$AUTO_PLAN"
   ((${#targets[@]})) || return 0
   if ((${#php_targets[@]})); then
+    # A rollback retags the original reference. Do not retag a reference shared
+    # by both PHP services, even if only one is a candidate this round.
+    local php_ref php74_ref
+    php_ref=$("${dc[@]}" config --images php) || return 1
+    if grep -Fxq php74 < <("${dc[@]}" config --services); then
+      php74_ref=$("${dc[@]}" config --images php74) || return 1
+      if [ "${php_ref#docker.io/library/}" = "${php74_ref#docker.io/library/}" ]; then
+        echo 'PHP 与 php74 共用同一个镜像标签，无法独立安全回滚，未切换。' >&2; return 1
+      fi
+    fi
     ldnmp_prepare_php_socket_binds "$candidate" "${live%/*}" "${php_targets[@]}" || return 1
   fi
   "${trial[@]}" config --format json > "$model" || return 1
@@ -957,8 +915,12 @@ LDNMP_NETWORK_CHECK
     ref=${selected_refs[$service]}
     pinned="docker.io/library/${ref%%:*}@${selected_manifests[$service]}"
     timeout 240 docker pull "$pinned" || return 1
-    [ "$(docker image inspect "$pinned" --format '{{.Id}}')" = "${expected_ids[$service]}" ] || return 1
-    docker image tag "$pinned" "$ref" || return 1
+    local pulled_id
+    pulled_id=$(docker image inspect "$pinned" --format '{{.Id}}') || return 1
+    if [ "$pulled_id" != "${expected_ids[$service]}" ] && [ "$pulled_id" != "${selected_manifests[$service]}" ]; then
+      echo "$service 拉取后的镜像 ID 与已校验的配置和平台清单均不匹配，未切换。" >&2; return 1
+    fi
+    expected_ids[$service]=$pulled_id
   done
   "${trial[@]}" config --format json > "$model" || return 1
   for service in "${targets[@]}"; do
@@ -972,10 +934,9 @@ LDNMP_NETWORK_CHECK
       mysql)
         old_version=$(docker exec mysql mysqld --version) || return 1
         new_version=$(docker run --rm --pull never --network none --entrypoint mysqld "${prepared_ids[$service]}" --version) || return 1
-        mysql_update_kind=$(ldnmp_mysql_update_path "$old_version" "$new_version") || return 1
-        [ "$mysql_update_kind" = same ] || { echo "自动任务不跨版本线更新 MySQL。" >&2; return 1; }
+        ldnmp_mysql_require_new_patch "$old_version" "$new_version" || return 1
         mysql_source=$(ldnmp_mysql_upgrade_source "$model" "${old_ids[mysql]}") || return 1
-        printf 'MySQL 更新预检（%s）：%s → %s；目标标签 %s。\n' "$([ "$mysql_update_kind" = cross ] && printf 跨版本 || printf 同版本线)" "$old_version" "$new_version" "$tag"
+        printf 'MySQL 同线更新预检：%s → %s；目标标签 %s。\n' "$old_version" "$new_version" "$tag"
         docker run --rm --pull never --network none --entrypoint mysqld "${prepared_ids[$service]}" --validate-config || return 1 ;;
       redis)
         redis_old_version=$(docker exec redis redis-server --version) || return 1
@@ -1027,7 +988,6 @@ LDNMP_NETWORK_CHECK
   cmp -s -- "$live" "$work/original" || { echo '预检期间 Compose 被修改，未切换。'; return 1; }
   if [ "$mode" = preflight ]; then
     echo '预检通过；未切换任何生产容器。'
-    [ "$mysql_update_kind" != cross ] || echo 'MySQL 跨版本若需重建，确认更新并停库后才做数据副本试升。'
     return 0
   fi
   [ "$SECONDS" -lt "$AUTO_DEADLINE" ] || { echo "预检超出维护窗口，未切换。" >&2; return 1; }
@@ -1040,19 +1000,10 @@ LDNMP_NETWORK_CHECK
       echo '切换期间 Compose 被其他操作修改，停止后续更新。' >&2
       return 1
     fi
-    cp -p -- "$live" "$work/switch.yml" &&
-      ldnmp_compose_set_image "$service" "${prepared_tags[$service]}" "$work/switch.yml" || return 1
+    cp -p -- "$live" "$work/switch.yml" || return 1
     case "$service" in php|php74) ldnmp_prepare_php_socket_binds "$work/switch.yml" "${live%/*}" "$service" || return 1 ;; esac
     if [ ! -e "$work/$service.runtime.tar" ] && ldnmp_update_can_skip_recreate "$service" "${prepared_ids[$service]}" "${old_ids[$service]}" "$work/switch.yml" /home/web; then
-      if [ "$service" = mysql ] && ! cmp -s -- "$live" "$work/switch.yml"; then
-        # The running container may already use the chosen tag; persist it without restarting.
-        cp -p -- "$work/switch.yml" "$work/publish.yml" &&
-          cmp -s -- "$live" "$work/original" && mv -fT -- "$work/publish.yml" "$live" &&
-          cp -p -- "$live" "$work/original" || return 1
-        echo "MySQL 已运行目标镜像，已写入 Compose 标签 ${prepared_tags[mysql]}。"
-      else
-        echo "$service 镜像和配置未变，运行正常，跳过重建。"
-      fi
+      echo "$service 镜像和配置未变，运行正常，跳过重建。"
       ldnmp_auto_status "$service" "无补丁" || return 1
       skipped+=("$service")
       attempted_service=
@@ -1077,25 +1028,16 @@ LDNMP_NETWORK_CHECK
     service_ioncube="$ioncube"
     [ "$service" != php74 ] || service_ioncube="$php74_ioncube"
     if [ "$service" = mysql ]; then
-      local stop_state mysql_events mysql_ro mysql_sro rollback_tag source_dev backup_dev
-      mysql_source=$(ldnmp_mysql_upgrade_source "$model" "${old_ids[mysql]}") || return 1
+      local stop_state mysql_events mysql_ro mysql_sro source_dev backup_dev
       source_dev=$(stat -c %d -- "$mysql_source") && backup_dev=$(stat -c %d -- /home) &&
         [ "$source_dev" = "$backup_dev" ] && ! mountpoint -q -- "$mysql_source" || {
           echo 'MySQL 数据目录与固定回滚目录不在同一文件系统，或数据目录本身是挂载点；未停库。' >&2; return 1;
         }
-      if [ "$mysql_update_kind" = cross ]; then
-        echo "将暂停数据库服务，备份并试升 ${prepared_tags[mysql]}；正式验证前禁止业务写入。"
-      else
-        echo "将暂停数据库服务并备份，直接更新同版本线镜像 ${prepared_tags[mysql]}，不启动试升容器；正式验证前禁止业务写入。"
-      fi
-      [ "$AUTO_EXECUTE" = yes ] || return 1
+      echo '将暂停数据库服务并备份，更新同版本线补丁；正式验证前禁止业务写入。'
       cmp -s -- "$live" "$work/original" && [ "$(docker inspect --type container --format '{{.Id}}' mysql)" = "${old_ids[mysql]}" ] || return 1
       ldnmp_update_readiness mysql || return 1
       read -r mysql_ro mysql_sro mysql_events <<< "$(ldnmp_mysql_root_sql 'SELECT @@global.read_only, @@global.super_read_only, @@global.event_scheduler')"
       [[ "$mysql_ro $mysql_sro" = '0 0' && "$mysql_events" =~ ^(ON|OFF|DISABLED)$ ]] || { echo '检测到非标准 MySQL 只读或事件配置，未切换。' >&2; return 1; }
-      if [ "$mysql_update_kind" = cross ]; then
-        mysql_password=$(docker exec "${old_ids[mysql]}" printenv MYSQL_ROOT_PASSWORD) && [ -n "$mysql_password" ] || return 1
-      fi
       ldnmp_mysql_site_inventory > "$work/mysql-sites.before" &&
         ldnmp_mysql_check_site_tables "$work/mysql-sites.before" "$work/mysql-sites.sql" || {
           echo '升级前无法用站点数据库账号读取现有业务表，未停止 MySQL。若有使用独立账号的库，请先核对。' >&2; return 1;
@@ -1117,12 +1059,10 @@ LDNMP_NETWORK_CHECK
         [ "$(docker inspect --type container --format '{{.Id}} {{.State.Status}}' mysql)" = "${old_ids[mysql]} exited" ] &&
         [ "$(docker image inspect "${prepared_tags[mysql]}" --format '{{.Id}}')" = "${prepared_ids[mysql]}" ] || return 1
       # Use a persistent read-only manifest until all checks pass, including across daemon restart.
-      rollback_tag="kejilion-rollback/mysql:${running_images[mysql]#sha256:}"
-      docker image tag "${running_images[mysql]}" "$rollback_tag" &&
-        cp -p -- "$live" "$work/mysql-rollback.yml" &&
-        ldnmp_compose_set_image mysql "$rollback_tag" "$work/mysql-rollback.yml" || return 1
+      cp -p -- "$work/switch.yml" "$work/mysql-held-base.yml" &&
+        ldnmp_compose_set_image mysql "${prepared_tags[mysql]}" "$work/mysql-held-base.yml" || return 1
       printf 'services:\n  mysql:\n    command: ["--super-read-only=ON", "--event-scheduler=OFF"]\n' > "$work/mysql-hold.override.yml" || return 1
-      local -a mysql_held=(docker compose --project-directory "${live%/*}" -f "$work/switch.yml" -f "$work/mysql-hold.override.yml")
+      local -a mysql_held=(docker compose --project-directory "${live%/*}" -f "$work/mysql-held-base.yml" -f "$work/mysql-hold.override.yml")
       (umask 077; "${mysql_held[@]}" config --no-interpolate > "$work/mysql-held.yml") &&
         docker compose --project-directory "${live%/*}" -f "$work/mysql-held.yml" config -q &&
         cmp -s -- "$live" "$work/original" && cp -p -- "$work/mysql-held.yml" "$work/mysql-held.publish" || return 1
@@ -1151,6 +1091,7 @@ LDNMP_NETWORK_CHECK
       # Point ordinary Compose invocations at the new engine before permitting writes.
       # After the commit point never restore a historical data copy automatically.
       trap '' INT TERM HUP
+      docker image tag "${prepared_ids[mysql]}" "${original_refs[mysql]}" || return 1
       mv -fT -- "$work/publish.yml" "$live" || return 1
       mysql_rollback_armed=n
       cp -p -- "$live" "$work/original" || return 1
@@ -1170,11 +1111,11 @@ LDNMP_NETWORK_CHECK
       updated+=(mysql)
       attempted_service=
       ldnmp_mysql_cleanup_backup "$mysql_backup" || { echo "MySQL 已升级，但临时备份清理失败：$mysql_backup" >&2; return 1; }
-      docker image rm "$rollback_tag" >/dev/null 2>&1 || :
       echo 'MySQL 已升级，已确认恢复可写且站点账号能读表，已删除升级前临时备份。'
       continue
     fi
     active_service="$service" active_rollback="$rollback_image" active_ready=n
+    docker image tag "${prepared_ids[$service]}" "${original_refs[$service]}" || return 1
     if ! { ldnmp_update_switch_service "$service" "${prepared_ids[$service]}" "$work/switch.yml" "${live%/*}" "$work/$service.runtime.tar" "$service_ioncube" &&
       { [[ "$service" != nginx && "$service" != php && "$service" != php74 ]] || [ -z "$AUTO_PROBE_URL" ] ||
         curl --noproxy '*' -fsS --max-time 8 -o /dev/null -- "$AUTO_PROBE_URL"; }; }; then
@@ -1204,10 +1145,6 @@ LDNMP_NETWORK_CHECK
   done
   echo '更新完成，目标容器已通过运行检查。'
 )
-
-ldnmp_phpmyadmin_http() {
-  docker exec "$1" php -d allow_url_fopen=1 -r '$c=stream_context_create(["http"=>["timeout"=>2]]); exit(@file_get_contents("http://127.0.0.1:80/",false,$c)===false ? 1 : 0);' >/dev/null 2>&1
-}
 
 main() (
   local action=${1:---check} clock AUTO_EXECUTE=no AUTO_DEADLINE=0 AUTO_PLAN schedule=${LDNMP_SCHEDULE:-}
@@ -1310,14 +1247,7 @@ def choose(service):
         identity=obj('docker','image','inspect',ref)[0]['Id']
         if identity!=c['Image'] or not suffix.endswith(identity.removeprefix('sha256:')):
             raise ValueError(f'{service}: 回滚镜像与运行容器不一致')
-        if repo=='php':
-            m=re.fullmatch(r'(\d+\.\d+-fpm-alpine)-[a-f0-9]{64}',suffix)
-            if not m: raise ValueError(f'{service}: 无法识别回滚 PHP 的版本线')
-            ref=f'php:{m[1]}'
-        elif repo=='mysql':
-            ver=version(run('docker','exec',service,'mysqld','--version').decode())
-            ref=f'mysql:{ver[0]}.{ver[1]}'
-        else: ref=f'{repo}:alpine'
+        return None,'使用历史回滚标签，恢复官方标签后再自动更新'
     if not ref.startswith(repo+':'): raise ValueError(f'{service}: 非官方受管镜像 {ref}')
     tag=ref.split(':',1)[1]
     current=None
@@ -1340,7 +1270,7 @@ def choose(service):
         if current[:2]!=line or candidate[:2]!=line or candidate<current: raise ValueError(f'{service}: 拒绝跨线、降级或版本不明的自动更新')
         if repo=='php' and candidate==current: return None,'无补丁'
         if repo=='mysql' and candidate==current: return None,'无补丁（同版本镜像变更不自动停库）'
-    if c['Image']==config: return None,'无补丁'
+    if c['Image'] in (config,manifest): return None,'无补丁'
     if current is None:
         try:
             old=version(run('docker','exec',service,'sh','-ec','nginx -v 2>&1' if repo=='nginx' else 'redis-server --version').decode()); new=version(env['NGINX_VERSION' if repo=='nginx' else 'REDIS_VERSION'])
@@ -1373,7 +1303,7 @@ LDNMP_AUTO_PLAN
   [ "$AUTO_EXECUTE" = yes ] || { echo '仅检查元数据，未拉取、编译或切换。'; return 0; }
   cmp -s /home/web/docker-compose.yml "$plan_dir/original" || { echo 'Compose 已变化，未切换。' >&2; return 1; }
   ldnmp_auto_docker_space || return 1
-  ldnmp_update_prepared all
+  ldnmp_update_prepared switch
 )
 if [ "${1:-}" = --schedule-api ]; then
   echo 'ldnmp-schedule-v1'
