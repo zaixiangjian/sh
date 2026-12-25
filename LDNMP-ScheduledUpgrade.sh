@@ -108,9 +108,8 @@ ldnmp_auto_run_logged() (
     return 0
   fi
   {
-    printf '%s\n%s\n%s（北京时间）\n操作：LDNMP %s\n' '------------------------------------------------' "$source" "$started" "$1"
-    cat -- "$spool"
-    ldnmp_auto_print_result "$AUTO_STATUS" "$rc"
+    printf '%s\n%s\n%s（北京时间）\n' '------------------------------------------------' "$source" "$started"
+    ldnmp_auto_print_result "$AUTO_STATUS" "$rc" "$spool"
     printf '结束时间：%s（北京时间）\n退出码：%s\n%s\n' "$(TZ=Asia/Shanghai date '+%F %T %z')" "$rc" '------------------------------------------------'
     exit "$rc"
   } 2>&1 | ldnmp_auto_log_writer "$logdir" $((1024 * 1024)) with-guide
@@ -124,7 +123,7 @@ ldnmp_auto_status() {
 }
 
 ldnmp_auto_print_result() {
-  local service value name any=n
+  local service value name any=n failed=n details=${3:-} reason version_text
   local -A values=() names=([nginx]=Nginx [mysql]=MySQL [php]=php [redis]=Redis [php74]=php74)
   while IFS=$'\t' read -r service value; do
     [[ "$service" =~ ^(nginx|mysql|php|redis|php74)$ ]] || continue
@@ -133,12 +132,30 @@ ldnmp_auto_print_result() {
   for service in nginx mysql php redis php74; do
     name=${names[$service]}; value=${values[$service]:-未检查}
     case "$value" in
-      '候选 '*) value="未切换（${value#候选 }）" ;;
-      '已更新 '*) any=y; value=${value#已更新 } ;;
+      '候选 '*) value="未切换 — ${value#候选 }" ;;
+      '已更新 '*)
+        any=y; value=${value#已更新 }
+        case "$service" in
+          php|php74)
+            version_text=${value%%；ionCube *}
+            value="$version_text，扩展验收通过${value#"$version_text"}" ;;
+          *) value+=，切换成功 ;;
+        esac ;;
+      更新失败*)
+        failed=y
+        if [ -n "$details" ] && [[ "$service" = php || "$service" = php74 ]]; then
+          reason=$(grep -E "^${service} 的 (PHP-FPM 未加载扩展：|php(-fpm)? 有原环境扩展未包含在新成品中：)" "$details" | tail -n 1)
+          [ -z "$reason" ] || value+=" — ${reason#* 的 }"
+        fi ;;
     esac
     printf '%s：%s\n' "$name" "$value"
   done
-  if [ "$2" != 0 ]; then echo '本轮结果：更新失败'
+  if [ "$2" != 0 ]; then
+    if [ "$failed" = n ] && [ -n "$details" ]; then
+      reason=$(grep -E '^(组件检查失败：|预检未完成，|存在.*备份，|维护窗口已过，|Compose 已变化，|Docker 磁盘可用空间不足|任务中断或恢复未确认，|MySQL 已升级，但临时备份清理失败)' "$details" | tail -n 1)
+      [ -z "$reason" ] || printf '失败原因：%s\n' "$reason"
+    fi
+    echo '本轮结果：更新失败'
   elif [ "$any" = y ]; then echo '本轮结果：更新成功'
   else echo '本轮结果：无变化'; fi
 }
@@ -1166,10 +1183,12 @@ LDNMP_NETWORK_CHECK
         nginx|php|php74|redis)
           trap '' INT TERM HUP
           if ldnmp_update_restore_service "$service" "$rollback_image" "$live" "$work" "${old_ids[$service]}"; then
+            phase='切换或验收，已回滚'
             if [ "$(docker inspect --type container --format '{{.Image}}' "$service")" = "$rollback_image" ]; then
               unset 'php_snapshots[$service]'
             fi
           else
+            phase='切换或验收，回滚未确认'
             unset 'php_snapshots[$service]'
             echo "$service 自动恢复未确认，保留恢复镜像 $rollback_image，请检查容器日志。" >&2
             [ -z "${AUTO_STOP:-}" ] || : > "$AUTO_STOP"
