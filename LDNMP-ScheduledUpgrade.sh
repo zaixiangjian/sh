@@ -629,11 +629,68 @@ LDNMP_NGINX_CHECK
   echo 'Nginx 配置预检通过。'
 }
 
+ldnmp_redis_compare() {
+  python3 - "$1" "$2" <<'LDNMP_REDIS_VERSION'
+import re, sys
+def version(text):
+    m = re.search(r'\bv=(\d+)\.(\d+)\.(\d+)(?=\s|$)', text)
+    if not m: sys.exit('Redis 版本无法确认，未切换。')
+    return tuple(map(int,m.groups()))
+old,new = map(version,sys.argv[1:])
+if new < old:
+    sys.exit('Redis 自动更新禁止降级，未切换。')
+print('y' if old == new else 'n')
+LDNMP_REDIS_VERSION
+}
+
+ldnmp_redis_validate_mount() {
+  local mounts
+  mounts=$(docker inspect --type container --format '{{json .Mounts}}' "$2") || return 1
+  python3 - "$1" "$mounts" <<'LDNMP_REDIS_MOUNT'
+import json, os, sys
+path='/home/web/redis'
+s=json.load(open(sys.argv[1]))['services']['redis']; volumes=s.get('volumes',[]); mounts=json.loads(sys.argv[2])
+def fail(): sys.exit('Redis 数据挂载或启动配置不符合试升条件，未停服务。')
+if len(volumes)!=1 or len(mounts)!=1 or any(s.get(k) for k in ('command','entrypoint','tmpfs','volumes_from','read_only','configs','secrets')): fail()
+v,m=volumes[0],mounts[0]
+if (v['type'],v['source'],v['target'],bool(v.get('read_only')))!=('bind',path,'/data',False): fail()
+if (m['Type'],m['Source'],m['Destination'],m['RW'])!=('bind',path,'/data',True): fail()
+if os.path.realpath(path)!=path or not os.path.isdir(path): fail()
+with open('/proc/self/mountinfo') as f:
+    if any(line.split()[4]==path or line.split()[4].startswith(path+'/') for line in f): fail()
+LDNMP_REDIS_MOUNT
+  [ "$(timeout 10 docker exec redis redis-cli --raw CONFIG GET dir)" = $'dir\n/data' ] &&
+    [ "$(timeout 10 docker exec redis redis-cli --raw CONFIG GET appendonly)" = $'appendonly\nno' ] &&
+    [ "$(timeout 10 docker exec redis redis-cli --raw CONFIG GET dbfilename)" = $'dbfilename\ndump.rdb' ] &&
+    [[ "$(timeout 10 docker exec redis redis-cli --raw CONFIG GET save)" =~ ^save[[:space:]][0-9]+[[:space:]][0-9]+ ]] || {
+      echo 'Redis 使用非标准持久化配置（仅验证了默认 RDB），请手动更新。' >&2; return 1;
+    }
+}
+
+ldnmp_redis_test_copy() {
+  local probe="$1" image="$2" data="$3" i
+  [ -s "$data/dump.rdb" ] || { echo 'Redis 冷备份缺少 dump.rdb，未切换。' >&2; return 1; }
+  timeout 30 docker run -d --pull never --name "$probe" --network none \
+    --mount "type=bind,src=$data,dst=/data" "$image" redis-server --save '' --appendonly no >/dev/null || return 1
+  for ((i=0;i<15;i++)); do
+    if [ "$(timeout 4 docker exec "$probe" redis-cli PING 2>/dev/null)" = PONG ]; then
+      timeout 4 docker exec "$probe" redis-cli INFO keyspace >/dev/null || return 1
+      echo 'Redis 持久化副本加载成功，未接入业务网络。'
+      return 0
+    fi
+    [ "$(timeout 4 docker inspect --type container --format '{{.State.Running}}' "$probe")" = true ] || break
+    sleep 1
+  done
+  echo 'Redis 持久化副本试升失败。' >&2
+  timeout 5 docker logs --tail 20 "$probe" >&2 || :
+  return 1
+}
+
 ldnmp_update_restore_service() {
   local service="$1" previous_image="$2" live="$3" work="$4" previous_container="$5" current previous_ref
   case "$service" in nginx|php|php74|redis) ;; *) return 1 ;; esac
   if [ "$service" = redis ] && [ "${redis_same_version:-n}" != y ]; then
-    echo 'Redis 版本已变化，不用旧镜像直接打开可能已改写的持久化文件，请人工恢复。' >&2
+    echo "Redis 新版可能已接收写入，不自动覆盖数据；保留冷备份：${redis_backup:-未找到}。" >&2
     return 1
   fi
   cmp -s -- "$live" "$work/original" || return 1
@@ -737,7 +794,7 @@ print(path)
 LDNMP_MYSQL_SOURCE
 }
 
-ldnmp_mysql_probe_available() {
+ldnmp_require_probe_absent() {
   local names
   names=$(docker ps -a --format '{{.Names}}') || return 1
   if grep -Fxq -- "$1" <<< "$names"; then
@@ -783,7 +840,7 @@ LDNMP_MYSQL_SITE_QUERIES
   ' < "$queries" >/dev/null
 }
 
-ldnmp_mysql_cleanup_backup() {
+ldnmp_remove_verified_backup() {
   [ -d "$1" ] && [ ! -L "$1" ] &&
     rm -rf --one-file-system -- "$1" && [ ! -e "$1" ] && [ ! -L "$1" ]
 }
@@ -821,7 +878,7 @@ ldnmp_mysql_rollback_cutover() {
     ldnmp_mysql_site_inventory > "$work/mysql-sites.rollback" &&
     cmp -s -- "$backup/site-tables.before" "$work/mysql-sites.rollback" &&
     ldnmp_mysql_check_site_tables "$backup/site-tables.before" "$work/mysql-sites.rollback.sql" &&
-    ldnmp_mysql_cleanup_backup "$backup"
+    ldnmp_remove_verified_backup "$backup"
 }
 
 ldnmp_update_prepared() (
@@ -832,6 +889,7 @@ ldnmp_update_prepared() (
   local active_service= active_rollback= active_ready=n redis_extension_version=
   local mysql_source= mysql_backup= mysql_restart_old=n mysql_rollback_armed=n
   local attempted_service= redis_same_version=n redis_old_version redis_new_version
+  local redis_backup= redis_restart_old=n redis_trial= redis_recovery_ref=
   [ "$EUID" -eq 0 ] && [ -s "$live" ] && [ ! -L "$live" ] && [ ! -L /home/web ] || return 1
   flock -n 8 || return 1 # lock inherited from main
   # Fixed private staging slot under the update lock; no accumulating backup files.
@@ -840,16 +898,34 @@ ldnmp_update_prepared() (
   if [ -e /home/.kejilion-mysql-upgrade-backup ] || [ -L /home/.kejilion-mysql-upgrade-backup ]; then
     echo '存在待处理的 MySQL 更新备份，未覆盖备份或工作目录。' >&2; return 1
   fi
-  ldnmp_mysql_probe_available kejilion-mysql-update-probe || return 1
+  ldnmp_require_probe_absent kejilion-mysql-update-probe || return 1
+  ldnmp_require_probe_absent kejilion-redis-update-probe || return 1
   if [ -e "$work" ]; then
     [ "$(stat -c '%u:%a:%F' -- "$work")" = '0:700:directory' ] || return 1
-    rm -rf -- "$work" || return 1
+    rm -rf --one-file-system -- "$work" || return 1
   fi
   (umask 077; mkdir -- "$work") || return 1
   ldnmp_cleanup_update() {
     local status="$1" snapshot
     local keep_work=n
     trap '' INT TERM HUP
+    if [ -n "$redis_trial" ] && ! docker rm -f "$redis_trial" >/dev/null 2>&1 &&
+       ! ldnmp_require_probe_absent "$redis_trial"; then
+      keep_work=y; status=1
+    fi
+    if [ "$redis_restart_old" = y ]; then
+      if docker start "${old_ids[redis]}" >/dev/null && ldnmp_update_readiness redis; then
+        echo 'Redis 未切换，原容器已恢复。' >&2
+        [ "$keep_work" = y ] || ldnmp_remove_verified_backup "$redis_backup" || status=1
+      else
+        echo "Redis 原容器恢复未确认，保留冷备份：$redis_backup" >&2
+        [ -z "${AUTO_STOP:-}" ] || : > "$AUTO_STOP"
+        keep_work=y; status=1
+      fi
+    fi
+    if [ -n "$redis_recovery_ref" ] && [ ! -e "$redis_backup" ]; then
+      docker image rm "$redis_recovery_ref" >/dev/null || status=1
+    fi
     if [ "$mysql_rollback_armed" = y ]; then
       if ldnmp_mysql_rollback_cutover "$live" "$work" "$mysql_backup" "$mysql_source" "${running_images[mysql]}"; then
         echo 'MySQL 切换失败，已恢复原数据库并验证业务表，已删除临时备份。' >&2
@@ -865,7 +941,7 @@ ldnmp_update_prepared() (
         echo '未启动生产新版，已恢复原 MySQL 容器。' >&2
         if [ -n "$mysql_backup" ] && [ -d "$mysql_backup" ]; then
           ldnmp_mysql_check_site_tables "$work/mysql-sites.before" "$work/mysql-sites.recovered.sql" &&
-            ldnmp_mysql_cleanup_backup "$mysql_backup" || status=1
+            ldnmp_remove_verified_backup "$mysql_backup" || status=1
         fi
       else
         echo '未确认原 MySQL 恢复运行，请立即检查。' >&2
@@ -1004,14 +1080,7 @@ LDNMP_NETWORK_CHECK
       redis)
         redis_old_version=$(docker exec redis redis-server --version) || return 1
         redis_new_version=$(docker run --rm --network none --pull never --entrypoint redis-server "${prepared_ids[$service]}" --version) || return 1
-        if [[ "$redis_old_version" =~ v=([0-9]+\.[0-9]+\.[0-9]+) ]]; then
-          redis_old_version=${BASH_REMATCH[1]}
-          if [[ "$redis_new_version" =~ v=([0-9]+\.[0-9]+\.[0-9]+) ]] && [ "${BASH_REMATCH[1]}" = "$redis_old_version" ]; then redis_same_version=y; fi
-        fi
-        if [ "$redis_same_version" != y ]; then
-          echo 'Redis 版本变化或无法确认版本；自动任务没有跨版本数据回滚，未切换，请手动更新。' >&2
-          return 1
-        fi
+        redis_same_version=$(ldnmp_redis_compare "$redis_old_version" "$redis_new_version") || return 1
         docker run --rm --pull never --network none --entrypoint sh "$tag" -ec '
           redis-server --port 0 --unixsocket /tmp/kejilion-redis.sock --save "" --appendonly no --daemonize yes
           for i in 1 2 3 4 5; do
@@ -1170,12 +1239,51 @@ LDNMP_NETWORK_CHECK
       active_service=
       ldnmp_auto_status mysql "已更新 ${transition[mysql]}" || return 1
       attempted_service=
-      ldnmp_mysql_cleanup_backup "$mysql_backup" || { echo "MySQL 已升级，但临时备份清理失败：$mysql_backup" >&2; return 1; }
+      ldnmp_remove_verified_backup "$mysql_backup" || { echo "MySQL 已升级，但临时备份清理失败：$mysql_backup" >&2; return 1; }
       echo 'MySQL 已升级，已确认恢复可写且站点账号能读表，已删除升级前临时备份。'
       continue
     fi
+    if [ "$service" = redis ] && [ "$redis_same_version" != y ]; then
+      phase='冷备份或隔离试升'
+      ldnmp_redis_validate_mount "$model" "${old_ids[redis]}" || return 1
+      ldnmp_auto_backup_space /home/web/redis /home || return 1
+      (umask 077; mkdir /home/.kejilion-redis-upgrade-backup) || { echo '已有 Redis 冷备份或无法创建，未停 Redis。' >&2; return 1; }
+      redis_backup=/home/.kejilion-redis-upgrade-backup
+      redis_recovery_ref="kejilion-auto-recovery/redis:${rollback_image#sha256:}"
+      docker image tag "$rollback_image" "$redis_recovery_ref" || return 1
+      cp -p -- "$live" "$redis_backup/docker-compose.before.yml" &&
+        printf '%s\n' "$rollback_image" > "$redis_backup/image.before" &&
+        printf '%s\n' "$redis_recovery_ref" > "$redis_backup/recovery-reference" || return 1
+      redis_restart_old=y
+      [ "$(timeout 30 docker exec redis redis-cli SAVE)" = OK ] &&
+        docker stop -t 30 "${old_ids[redis]}" >/dev/null &&
+        [ "$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "${old_ids[redis]}")" = 'exited 0' ] || return 1
+      cp -a --reflink=auto --sparse=always -- /home/web/redis "$redis_backup/data" &&
+        touch "$redis_backup/copy-complete" &&
+        cp -a --reflink=auto --sparse=always -- "$redis_backup/data" "$work/redis-trial-data" || return 1
+      redis_trial=kejilion-redis-update-probe
+      ldnmp_redis_test_copy "$redis_trial" "${prepared_ids[redis]}" "$work/redis-trial-data" || return 1
+      docker rm -f "$redis_trial" >/dev/null || return 1
+      redis_trial=
+      rm -rf --one-file-system -- "$work/redis-trial-data" || return 1
+      cmp -s -- "$live" "$work/original" &&
+        [ "$(docker inspect --format '{{.Id}} {{.State.Status}}' redis)" = "${old_ids[redis]} exited" ] &&
+        [ "$(docker image inspect "${prepared_tags[redis]}" --format '{{.Id}}')" = "${prepared_ids[redis]}" ] || return 1
+      [ "$SECONDS" -lt "$AUTO_DEADLINE" ] || return 1
+    fi
     active_service="$service" active_rollback="$rollback_image" active_ready=n
-    docker image tag "${prepared_ids[$service]}" "${original_refs[$service]}" || return 1
+    trap '' INT TERM HUP
+    if ! docker image tag "${prepared_ids[$service]}" "${original_refs[$service]}"; then
+      echo "$service 镜像标签切换失败，未启动新版。" >&2
+      return 1
+    fi
+    if [ "$service" = redis ] && [ "$redis_same_version" != y ]; then
+      redis_restart_old=n
+      phase='正式切换或验收'
+    fi
+    trap 'ldnmp_interrupt_update 130' INT
+    trap 'ldnmp_interrupt_update 143' TERM
+    trap 'ldnmp_interrupt_update 129' HUP
     if ! { ldnmp_update_switch_service "$service" "${prepared_ids[$service]}" "$work/switch.yml" "${live%/*}" "$work/$service.runtime.tar" "$service_ioncube" &&
       { [[ "$service" != nginx && "$service" != php && "$service" != php74 ]] || [ -z "$AUTO_PROBE_URL" ] ||
         curl --noproxy '*' -fsS --max-time 8 -o /dev/null -- "$AUTO_PROBE_URL"; }; }; then
@@ -1209,6 +1317,9 @@ LDNMP_NETWORK_CHECK
     active_service=
     ldnmp_auto_status "$service" "已更新 ${transition[$service]}" || return 1
     attempted_service=
+    if [ "$service" = redis ] && [ -n "$redis_backup" ]; then
+      ldnmp_remove_verified_backup "$redis_backup" || { echo "Redis 已更新，冷备份清理失败：$redis_backup" >&2; return 1; }
+    fi
   done
   echo '更新完成，目标容器已通过运行检查。'
 )
@@ -1219,8 +1330,9 @@ ldnmp_auto_apply_components() {
   while IFS= read -r row; do
     component=${row%%$'\t'*}
     if (( SECONDS >= AUTO_DEADLINE )); then echo '维护窗口已过，不再开始切换后续组件。' >&2; return 1; fi
-    if [ -e /home/.kejilion-mysql-upgrade-backup ] || [ -L /home/.kejilion-mysql-upgrade-backup ]; then
-      echo '存在未处理的 MySQL 恢复备份，停止后续更新。' >&2; return 1
+    if [ -e /home/.kejilion-mysql-upgrade-backup ] || [ -L /home/.kejilion-mysql-upgrade-backup ] ||
+       [ -e /home/.kejilion-redis-upgrade-backup ] || [ -L /home/.kejilion-redis-upgrade-backup ]; then
+      echo '存在未处理的 MySQL 或 Redis 恢复备份，停止后续更新。' >&2; return 1
     fi
     printf '%s\n' "$row" > "$one" || return 1
     cp -- /home/web/docker-compose.yml "$compose_before" || return 1
@@ -1372,7 +1484,7 @@ def choose(service):
         try:
             old=version(run('docker','exec',service,'sh','-ec','nginx -v 2>&1' if repo=='nginx' else 'redis-server --version').decode()); new=version(env['NGINX_VERSION' if repo=='nginx' else 'REDIS_VERSION'])
         except (ValueError,KeyError,subprocess.SubprocessError): old=new=None
-        if repo=='redis' and (old is None or old!=new): return None,'版本变化或未知，留给手动更新（不自动降级持久化数据）'
+        if repo=='redis' and (old is None or new is None or new<old): return None,'目标是降级或版本未知，留给手动处理'
     else: old,new=current,candidate
     transition=(f'{dotted(old)} → {dotted(new)}' if old and new and old!=new else (f'{dotted(new)}（镜像变更）' if new else '镜像变更'))
     if repo=='php': transition+='；ionCube '+('已启用，保留' if loader=='y' else '未安装，保持不安装')
